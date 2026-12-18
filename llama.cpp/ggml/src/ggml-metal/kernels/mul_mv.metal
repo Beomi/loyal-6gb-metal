@@ -3351,6 +3351,14 @@ kernel void kernel_mul_mv_packed_q3_K(
     }
 }
 
+// Form each 32-bit mask in the order 0,16,1,17,...,15,31. The bit-plane
+// dot product uses the same permutation for both operands. In the matrix
+// path the even and odd bits then directly give the first and second
+// sixteen trits, in the original order used for floating-point accumulation.
+inline ushort tq1_mask_lane(ushort lane) {
+    return (lane >> 1) | ((lane & 1) << 4);
+}
+
 // Pack four trits in seven bit planes. Each byte lane describes eight independent quartets.
 // The fourth sign fits in a spare sign bit of a zero trit. Reserve the empty mask for
 // four nonzero trits ending in -1, and the unused (mask=1, signs=2) code for all zeros.
@@ -3370,8 +3378,9 @@ kernel void kernel_tq1_pack_weights(
     const int t = r < 160 ? tq1_0_trit(b.qs[lane], pow3[r/32]) :
                   r < 240 ? tq1_0_trit(b.qs[32 + r%16], pow3[(r - 160)/16]) :
                             tq1_0_trit(b.qh[r%4], pow3[(r - 240)/4]);
-    const uint nz = (uint) simd_vote::vote_t(simd_ballot(t != 0));
-    const uint neg = (uint) simd_vote::vote_t(simd_ballot(t < 0));
+    const int v = simd_shuffle(t, tq1_mask_lane(lane));
+    const uint nz = (uint) simd_vote::vote_t(simd_ballot(v != 0));
+    const uint neg = (uint) simd_vote::vote_t(simd_ballot(v < 0));
     if (lane == 0) {
         const uint nz0 = nz & 255;
         const uint nz1 = (nz >> 8) & 255;
@@ -3432,15 +3441,27 @@ inline void tq1_write_bits(
             }
         }
     } else {
+        const uint v = simd_shuffle(q, tq1_mask_lane(lane));
         FOR_UNROLL (short j = 0; j < 8; ++j) {
-            const uint mask = (uint) simd_vote::vote_t(simd_ballot((q & (1u << j)) != 0));
+            const uint mask = (uint) simd_vote::vote_t(simd_ballot((v & (1u << j)) != 0));
             if (lane == j) {
-                bits[ib].plane[sg][j] = mask;
+                if (cols >= 2 && cols <= 6) {
+                    // Keep activation masks contiguous for the same input block.
+                    const uint k = ib - col*nb;
+                    ((device uint *) bits)[((k*cols + col)*8 + sg)*8 + j] = mask;
+                } else {
+                    bits[ib].plane[sg][j] = mask;
+                }
             }
         }
     }
     if (!mma && tid == 0) {
-        bits[ib].d = d != 0.0f ? 1.0f/scale : 0.0f;
+        const float factor = d != 0.0f ? 1.0f/scale : 0.0f;
+        if (cols >= 2 && cols <= 6) {
+            ((device float *) bits)[64*nb*cols + ib] = factor;
+        } else {
+            bits[ib].d = factor;
+        }
     }
 }
 
@@ -3536,16 +3557,6 @@ kernel void kernel_tq1_rms_fwht_q8(
     tq1_write_bits<false>(v, mx + (sg/8)*8, bits, idx/256, tid%256, lane, sg%8, 20, 1, 0);
 }
 
-// Split two 32-bit masks into four interleaved pairs of 16-bit masks.
-inline uint4 tq1_spread_bits(uint2 x) {
-    uint4 v = uint4(x.x, x.x >> 16, x.y, x.y >> 16) & 0xffffu;
-    v = (v | (v << 8)) & 0x00ff00ffu;
-    v = (v | (v << 4)) & 0x0f0f0f0fu;
-    v = (v | (v << 2)) & 0x33333333u;
-    v = (v | (v << 1)) & 0x55555555u;
-    return v;
-}
-
 // Decode the same four-trit, seven-bit format used by the single-token path.
 // Each pair of bits becomes a signed ternary code (00, 01 or 11).
 inline uint4 tq1_matrix_codes(device const uint * masks, uint idx, uint count) {
@@ -3559,7 +3570,9 @@ inline uint4 tq1_matrix_codes(device const uint * masks, uint idx, uint count) {
     const uint2 clear = high & ~(raw >> 24) & ~full & 255;
     const uint2 m = (raw | (full*0x01010101u)) & ~clear;
     const uint2 n = (s | ((high | full) << 24)) & m;
-    return tq1_spread_bits(m) | (tq1_spread_bits(n) << 1);
+    const uint2 a = (m & 0x55555555u) | ((n << 1) & 0xaaaaaaaau);
+    const uint2 b = ((m >> 1) & 0x55555555u) | (n & 0xaaaaaaaau);
+    return uint4(a.x, b.x, a.y, b.y);
 }
 
 // Lay out the FP16 activation fragments for a SIMD-group matrix multiply.
@@ -3771,6 +3784,11 @@ kernel void kernel_mul_mv_tq1_popcount(
         ushort sg [[simdgroup_index_in_threadgroup]]) {
     const uint nb = shape.x;
     const uint row = (group*2 + sg)*nr;
+    // Four rows are always aligned. An odd number of four-row groups
+    // may leave the last SIMD group of the threadgroup unused.
+    if (row >= shape.y) {
+        return;
+    }
     const uint l = lane%8;
     const uint count = shape.y*nb;
     device const ushort * lo = (device const ushort *) (masks + count*8);
@@ -3796,10 +3814,13 @@ kernel void kernel_mul_mv_tq1_popcount(
             d[r] = float(scales[block]);
         }
         FOR_UNROLL (short col = 0; col < nc; ++col) {
-            device const tq1_bits & act = bits[col*nb + ib];
+            constexpr bool packed = nc >= 2 && nc <= 6;
+            const uint id = col*nb + ib;
+            const float scale = packed ? ((device const float *) bits)[64*nc*nb + id] : bits[id].d;
             uint planes[8];
             FOR_UNROLL (short j = 0; j < 8; ++j) {
-                planes[j] = act.plane[l][j];
+                planes[j] = packed ? ((device const uint *) bits)[((ib*nc + col)*8 + l)*8 + j]
+                                   : bits[id].plane[l][j];
             }
             FOR_UNROLL (short r = 0; r < nr; ++r) {
                 // For -1 weights the inverted int8 bits represent -x - 1.
@@ -3807,7 +3828,7 @@ kernel void kernel_mul_mv_tq1_popcount(
                 FOR_UNROLL (short j = 0; j < 8; ++j) {
                     dot += (int) popcount((planes[j] ^ w[r].y) & w[r].x)*(j == 7 ? -128 : (1 << j));
                 }
-                sums[col][r] += float(dot)*(d[r]*act.d);
+                sums[col][r] += float(dot)*(d[r]*scale);
             }
         }
     }
@@ -3824,20 +3845,20 @@ kernel void kernel_mul_mv_tq1_popcount(
 
 typedef decltype(kernel_mul_mv_tq1_popcount<1, 2>) kernel_tq1_bits_t;
 template [[host_name("kernel_mul_mv_tq1_popcount_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, 2>;
-template [[host_name("kernel_mul_mv_tq1_popcount_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 2>;
-template [[host_name("kernel_mul_mv_tq1_popcount_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 2>;
-template [[host_name("kernel_mul_mv_tq1_popcount_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 2>;
-template [[host_name("kernel_mul_mv_tq1_popcount_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 2>;
-template [[host_name("kernel_mul_mv_tq1_popcount_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 4>;
+template [[host_name("kernel_mul_mv_tq1_popcount_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 4>;
+template [[host_name("kernel_mul_mv_tq1_popcount_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 4>;
+template [[host_name("kernel_mul_mv_tq1_popcount_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 4>;
+template [[host_name("kernel_mul_mv_tq1_popcount_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 4>;
 template [[host_name("kernel_mul_mv_tq1_popcount_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7, 2>;
 template [[host_name("kernel_mul_mv_tq1_popcount_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8, 2>;
 
 template [[host_name("kernel_mul_mv_tq1_popcount_add_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, 2, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 2, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 2, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 2, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 2, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 4, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 4, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 4, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 4, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 4, true>;
 template [[host_name("kernel_mul_mv_tq1_popcount_add_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7, 2, true>;
 template [[host_name("kernel_mul_mv_tq1_popcount_add_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8, 2, true>;
 

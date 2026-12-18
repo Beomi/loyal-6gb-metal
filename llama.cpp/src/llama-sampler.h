@@ -35,6 +35,14 @@ struct llama_sampler_chain {
     mutable int32_t n_sample;
 };
 
+// CPU-only preparation for a dense vocabulary followed by optional penalties
+// and small top-k. Return false without advancing any state on unsupported
+// samplers, ambiguous scores, ties or an unhelpful cutoff.
+// The workspace may change on fallback. Only use out when the result is true.
+LLAMA_API bool llama_sampler_try_dense_top_k(
+        llama_sampler * smpl, const float * logits, int32_t n_vocab,
+        std::vector<llama_token_data> & work, llama_token_data_array & out);
+
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 

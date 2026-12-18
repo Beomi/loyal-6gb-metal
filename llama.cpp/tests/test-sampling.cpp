@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "../src/llama-sampler.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -164,6 +165,89 @@ static void test_typical(const std::vector<float> & probs, const std::vector<flo
     DUMP(&tester.cur_p);
 
     tester.check();
+}
+
+static void test_masked_top_k() {
+    std::vector<llama_token_data> data;
+    for (int i = 0; i < 512; ++i) {
+        data.push_back({i, i < 256 ? -INFINITY : float(i), 0.0f});
+    }
+    data[0].logit = INFINITY;
+    llama_token_data_array p = {data.data(), data.size(), -1, false};
+    auto * top = llama_sampler_init_top_k(150);
+    llama_sampler_apply(top, &p);
+    GGML_ASSERT(p.size == 150 && p.sorted && p.data[0].id == 0);
+    for (int i = 1; i < 150; ++i) {
+        GGML_ASSERT(p.data[i].id == 512 - i);
+    }
+    llama_sampler_free(top);
+}
+
+static void test_prefilter() {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(__FAST_MATH__)
+    constexpr int n = 32768;
+    std::vector<float> logits(n);
+    for (int i = 0; i < n; ++i) {
+        logits[i] = float((i * 8191) % n) / n;
+    }
+    auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain, llama_sampler_init_penalties(n, 64, 1.0f, 0.0f, 1.5f));
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(20));
+    for (int i = 0; i < n; ++i) {
+        if (logits[i] >= 1.0f - 64.0f/n) {
+            llama_sampler_accept(chain, i);
+        }
+    }
+    std::vector<llama_token_data> work;
+    llama_token_data_array p = {};
+    GGML_ASSERT(llama_sampler_try_dense_top_k(chain, logits.data(), n, work, p));
+    GGML_ASSERT(p.size == 20 && p.sorted && p.selected == -1);
+    for (int i = 0; i < 20; ++i) {
+        GGML_ASSERT(p.data[i].logit == 1.0f - float(65+i)/n);
+    }
+    logits[0] = logits[1] = 100.0f;
+    GGML_ASSERT(!llama_sampler_try_dense_top_k(chain, logits.data(), n, work, p));
+    llama_sampler_free(chain);
+#endif
+}
+
+static void test_penalty_ids() {
+    auto * original = llama_sampler_init_penalties(16, 5, 2.0f, 0.25f, 0.5f);
+    for (llama_token id : {2, 0, 15, 0, -1, 16}) {
+        llama_sampler_accept(original, id);
+    }
+    auto * copy = llama_sampler_clone(original);
+    llama_sampler_reset(original);
+    for (int mode = 0; mode < 6; ++mode) {
+        const size_t n = mode == 3 ? 8 : mode == 4 ? 0 : mode == 5 ? 17 : 16;
+        std::vector<llama_token_data> data;
+        for (size_t i = 0; i < n; ++i) {
+            data.push_back({(llama_token) i, i % 2 ? -2.0f : 2.0f, 0.25f});
+        }
+        if (mode == 1) {
+            std::swap(data[5], data[15]);
+        } else if (mode == 2) {
+            data[9].id = 0;
+        }
+        const auto before = data;
+        llama_token_data_array p = {data.data(), n, -1, true};
+        llama_sampler_apply(original, &p);
+        for (size_t i = 0; i < n; ++i) {
+            GGML_ASSERT(data[i].logit == before[i].logit);
+        }
+        p.sorted = true;
+        llama_sampler_apply(copy, &p);
+        GGML_ASSERT(!p.sorted && p.size == n && p.selected == -1);
+        for (size_t i = 0; i < n; ++i) {
+            const auto id = before[i].id;
+            const float v = before[i].logit;
+            const int count = id == 0 ? 2 : (id == 15 || id == 16 ? 1 : 0);
+            const float expected = count ? (v < 0 ? v * 2 : v / 2) - 0.25f * count - 0.5f : v;
+            GGML_ASSERT(data[i].id == id && data[i].logit == expected && data[i].p == before[i].p);
+        }
+    }
+    llama_sampler_free(copy);
+    llama_sampler_free(original);
 }
 
 static void test_penalties(
@@ -336,6 +420,9 @@ static void test_perf() {
 }
 
 int main(void) {
+    test_penalty_ids();
+    test_prefilter();
+    test_masked_top_k();
     ggml_time_init();
 
     test_dist_singleton_rng();

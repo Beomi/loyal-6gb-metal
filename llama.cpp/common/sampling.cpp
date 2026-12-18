@@ -6,6 +6,7 @@
 #include "reasoning-budget.h"
 
 #include "ggml.h"
+#include "../src/llama-sampler.h"
 
 #include <algorithm>
 #include <cctype>
@@ -524,7 +525,7 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 }
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
-    return new common_sampler {
+    auto * copy = new common_sampler {
         /* .params  = */ gsmpl->params,
         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
@@ -534,6 +535,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
     };
+    copy->cur_p.data = gsmpl->cur_p.data ? copy->cur.data() : nullptr;
+    return copy;
 }
 
 void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
@@ -623,6 +626,17 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // Grammar and reasoning filters must see the original dense scores.
+    if (!grmr && !rbudget && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+            !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        if (llama_sampler_try_dense_top_k(chain, logits, n_vocab, gsmpl->cur, cur_p)) {
+            GGML_ASSERT(cur_p.selected >= 0 && cur_p.selected < (int32_t) cur_p.size);
+            return cur_p.data[cur_p.selected].id;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 

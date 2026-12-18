@@ -450,3 +450,100 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+// Single-token convolution, normalization of Q/K, and the two independent
+// recurrent projections. The host checks the head count, filter width, shapes,
+// use counts, source aliases, state layout and access ranges before choosing this.
+template<bool replay>
+kernel void kernel_tq1_recurrent_inputs(
+        device float        * history,
+        device const int    * cols,
+        device const float4 * qkv,
+        device const float4 * weights,
+        device const float4 * hidden,
+        device const half4  * wa,
+        device const half4  * wb,
+        device const float  * dt,
+        device const float  * rate,
+        device float        * packed,
+        constant float      * params,
+        uint group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float2 partial[4];
+    if (group < 20) {
+        // A SIMD group owns one head. The same lane reads and updates all
+        // three history values for each channel, even during partial replay.
+        const ushort head = 4*group + sg;
+        const uint i = head*32 + lane;
+        const float4 in = qkv[i];
+        float4 v;
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            uint ch = 4*i + j;
+            float4 window;
+            if (replay) {
+                const int last = int(params[2]) - 1;
+                window = float4(history[clamp(cols[0], 0, last)*10240 + ch],
+                                history[clamp(cols[1], 0, last)*10240 + ch],
+                                history[clamp(cols[2], 0, last)*10240 + ch], in[j]);
+                history[ch]         = window.y;
+                history[10240 + ch] = window.z;
+                history[20480 + ch] = window.w;
+            } else {
+                window = float4(history[3*ch], history[3*ch + 1], history[3*ch + 2], in[j]);
+                history[3*ch]     = window.y;
+                history[3*ch + 1] = window.z;
+                history[3*ch + 2] = window.w;
+            }
+            const float sum = dot(window, weights[ch]);
+            v[j] = sum/(1.0f + exp(-sum));
+        }
+        if (head < 32) {
+            const float norm = simd_sum(dot(v, v));
+            const float scale = 1.0f/sqrt(norm/128.0f + params[0]);
+            v = (v*scale)*params[1];
+        }
+        ((device float4 *) packed)[i] = v;
+        return;
+    }
+
+    // Preserve the float4 reduction order of the four-SIMD-group F16 dot.
+    const uint offset = group - 20;
+    const bool gate = offset < 24;
+    const uint row = 2*(offset%24);
+    device const half4 * coeff = gate ? wa : wb;
+    float2 acc = 0;
+    for (uint ib = sg*16 + lane/2; ib < 160; ib += 64) {
+        const uint idx = ib*8 + (lane%2)*4;
+        float2 t = 0;
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            const float4 u = hidden[idx + j];
+            t.x += dot(float4(coeff[row*1280 + idx + j]), u);
+            t.y += dot(float4(coeff[(row + 1)*1280 + idx + j]), u);
+        }
+        acc += t;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const float2 total = simd_sum(lane < 4 ? partial[lane] : float2(0));
+        if (lane == 0) {
+            FOR_UNROLL (short j = 0; j < 2; ++j) {
+                if (gate) {
+                    const float u = total[j] + dt[row + j];
+                    const float sp = select(ggml_metal_log1p(precise::exp(u)), u, u > 20.0f);
+                    packed[10240 + row + j] = sp*rate[row + j];
+                } else {
+                    packed[10288 + row + j] = 1.0f/(1.0f + exp(-total[j]));
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_tq1_recurrent_inputs<false>) kernel_tq1_recurrent_inputs_t;
+template [[host_name("kernel_tq1_rec_front")]]        kernel kernel_tq1_recurrent_inputs_t kernel_tq1_recurrent_inputs<false>;
+template [[host_name("kernel_tq1_rec_front_replay")]] kernel kernel_tq1_recurrent_inputs_t kernel_tq1_recurrent_inputs<true>;

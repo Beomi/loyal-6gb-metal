@@ -6,6 +6,10 @@
 
 #include "ggml-cpp.h"
 
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(__FAST_MATH__)
+#include <arm_neon.h>
+#endif
+
 #include <array>
 #include <algorithm>
 #include <cassert>
@@ -153,8 +157,9 @@ static void llama_token_data_array_partial_sort(const llama_token_data_array & c
 
     for (int i = 0; i < (int)cur.size; ++i) {
         const float val = cur.data[i].logit;
-        int ib = int(bucket_scale * val + bucket_inter); //nbuckets * (val - bucket_low) / (bucket_high - bucket_low);
-        ib = std::max(0, std::min(nbuckets - 1, ib));
+        // Masked logits may be -infinity. Clamp before converting to int.
+        const float bucket = bucket_scale * val + bucket_inter;
+        const int ib = (int) std::min(float(nbuckets - 1), std::max(0.0f, bucket));
         bucket_idx.push_back(ib);
         ++histo[ib];
     }
@@ -939,6 +944,13 @@ llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_conte
     } else {
         const auto * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
+        llama_token_data_array selected;
+        if (llama_sampler_try_dense_top_k(smpl, logits, n_vocab, cur, selected)) {
+            GGML_ASSERT(selected.selected >= 0 && selected.selected < (int32_t) selected.size);
+            const llama_token token = selected.data[selected.selected].id;
+            llama_sampler_accept(smpl, token);
+            return token;
+        }
         cur.resize(n_vocab);
         for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
             cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -2927,26 +2939,47 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
-
-        const int count = token_iter->second;
-
+    const auto adjust = [ctx](llama_token_data & data, int count) {
         assert(count > 0 && count <= ctx->penalty_last_n);
 
         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
+        if (data.logit <= 0) {
+            data.logit *= ctx->penalty_repeat;
         } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
+            data.logit /= ctx->penalty_repeat;
         }
 
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        data.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // When all vocabulary IDs occur once in order, only touch the recent
+    // tokens. The sorted flag refers to logits, so check every ID first.
+    // An OR reduction lets the compiler vectorize this read-only pass.
+    bool dense = ctx->n_vocab > 0 && cur_p->size == (size_t) ctx->n_vocab &&
+                 ctx->token_count.size() < cur_p->size / 2;
+    if (dense) {
+        uint32_t mismatch = 0;
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            mismatch |= (uint32_t) cur_p->data[i].id ^ (uint32_t) i;
+        }
+        dense = mismatch == 0;
+    }
+
+    if (dense) {
+        for (const auto & entry : ctx->token_count) {
+            const size_t id = (size_t) entry.first;
+            if (id < cur_p->size) {
+                adjust(cur_p->data[id], entry.second);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto it = ctx->token_count.find(cur_p->data[i].id);
+            if (it != ctx->token_count.end()) {
+                adjust(cur_p->data[i], it->second);
+            }
+        }
     }
 
     cur_p->sorted = false;
@@ -3195,6 +3228,125 @@ struct llama_sampler * llama_sampler_init_penalties(
             penalty_freq,
             penalty_present)
     );
+}
+
+bool llama_sampler_try_dense_top_k(
+        llama_sampler * smpl, const float * logits, int32_t n_vocab,
+        std::vector<llama_token_data> & work, llama_token_data_array & out) {
+#if defined(__APPLE__) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(__FAST_MATH__)
+    if (!smpl || !logits || smpl->iface != &llama_sampler_chain_i ||
+            n_vocab < 32768 || n_vocab % 64 != 0) {
+        return false;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    if (chain->is_init) {
+        return false;
+    }
+    size_t affected = 0;
+    llama_sampler * penalty = nullptr;
+    int k = 0;
+    size_t pos = 0;
+    for (; pos < chain->samplers.size(); ++pos) {
+        llama_sampler * step = chain->samplers[pos].ptr;
+        if (step->iface == &llama_sampler_empty_i) {
+            continue;
+        }
+        if (step->iface == &llama_sampler_penalties_i && !penalty) {
+            auto * p = (llama_sampler_penalties *) step->ctx;
+            if (p->n_vocab != n_vocab || p->token_count.size() > 128 ||
+                    !(p->penalty_repeat >= 1.0f && p->penalty_freq >= 0.0f && p->penalty_present >= 0.0f) ||
+                    !std::isfinite(p->penalty_repeat) || !std::isfinite(p->penalty_freq) || !std::isfinite(p->penalty_present)) {
+                return false;
+            }
+            penalty = step;
+            affected = p->token_count.size();
+            continue;
+        }
+        if (step->iface != &llama_sampler_top_k_i) {
+            return false;
+        }
+        k = ((llama_sampler_top_k *) step->ctx)->k;
+        break;
+    }
+    if (k < 1 || k >= 128) {
+        return false;
+    }
+    time_meas tm(chain->t_sample_us, chain->params.no_perf);
+
+    // Each group contributes at least one distinct ID at or above the
+    // minimum group maximum. No more than 'affected' scores can decrease.
+    // Any score below the cutoff is therefore outside even the first k+1.
+    // Interleave IDs to avoid grouping low-probability portions of the vocabulary
+    // together. We only need complete groups for the bound. The second pass
+    // always includes the remaining IDs. k < 128 and affected <= 128.
+    const int groups = (k + (int) affected + 16) & ~15;
+    float32x4_t maxima[64];
+    for (int j = 0; j < groups; j += 4) {
+        maxima[j/4] = vld1q_f32(logits + j);
+    }
+    for (int base = groups; base <= n_vocab - groups; base += groups) {
+        for (int j = 0; j < groups; j += 4) {
+            maxima[j/4] = vmaxq_f32(maxima[j/4], vld1q_f32(logits + base + j));
+        }
+    }
+    float32x4_t low = maxima[0];
+    for (int j = 4; j < groups; j += 4) {
+        low = vminq_f32(low, maxima[j/4]);
+    }
+    const float cutoff = vminvq_f32(low);
+    if (!std::isfinite(cutoff)) {
+        return false;
+    }
+    work.clear();
+    work.reserve(512);
+    for (int j = 0; j < n_vocab; j += 16) {
+        const float32x4_t a = vmaxq_f32(vld1q_f32(logits + j), vld1q_f32(logits + j + 4));
+        const float32x4_t b = vmaxq_f32(vld1q_f32(logits + j + 8), vld1q_f32(logits + j + 12));
+        const float peak = vmaxvq_f32(vmaxq_f32(a, b));
+        if (peak < cutoff) {
+            continue;
+        }
+        if (!std::isfinite(peak) || work.size() > 4096) {
+            return false;
+        }
+        for (int i = j; i < j + 16; ++i) {
+            if (logits[i] >= cutoff) {
+                work.push_back({i, logits[i], 0.0f});
+            }
+        }
+    }
+    if (work.size() <= (size_t) k) {
+        return false;
+    }
+    llama_token_data_array p = {work.data(), work.size(), -1, false};
+    if (penalty) {
+        llama_sampler_penalties_apply(penalty, &p);
+    }
+    // A tie in the retained prefix (including its boundary) can be ordered
+    // differently by partial_sort after filtering. In that case let the full
+    // sampler decide. No RNG or stateful sampler has run yet.
+    llama_sampler_top_k_impl(&p, k + 1);
+    if (p.data[k].logit < cutoff) {
+        return false;
+    }
+    for (int i = 0; i < k; ++i) {
+        if (!(p.data[i].logit > p.data[i + 1].logit)) {
+            return false;
+        }
+    }
+    p.size = k;
+    for (++pos; pos < chain->samplers.size(); ++pos) {
+        auto * step = chain->samplers[pos].ptr;
+        if (step->iface->apply) {
+            llama_sampler_apply(step, &p);
+        }
+    }
+    out = p;
+    return true;
+#else
+    (void) smpl; (void) logits; (void) n_vocab; (void) work; (void) out;
+    return false;
+#endif
 }
 
 // top-n-sigma
