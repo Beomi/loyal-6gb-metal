@@ -4,7 +4,7 @@
 
 [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f)를 Apple Silicon에서 실행하는 llama.cpp 포크입니다. Metal 백엔드는 원본 GGUF의 TQ1_0 삼진 가중치를 읽고, 한 토큰씩 생성할 때 비트 연산으로 내적을 계산합니다.
 
-[기준 소스와 최적화 코드 비교](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal 커널](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [서버](llama.cpp/tools/server) · [측정 기록](benchmarks/m1-max.json)
+[기준 소스와 최적화 코드 비교](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal 커널](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [서버](llama.cpp/tools/server) · [M4 Pro 측정 기록](benchmarks/m4-pro.json) · [M1 Max 측정 기록](benchmarks/m1-max.json)
 
 ## 빌드와 실행
 
@@ -63,6 +63,23 @@ curl --noproxy '*' -fsS http://127.0.0.1:18080/v1/chat/completions \
 ### 후보 검증
 
 단일 토큰 디코드와 여러 후보를 검증하는 경로가 압축된 가중치와 Q3_K 출력 캐시를 공유합니다. 순환 상태 저장, 정규화, 아다마르 변환, 입력 양자화의 일부를 합쳤습니다. 선택적 DFlash2 초안 모델이 제안한 토큰은 Loyal이 검증합니다.
+
+## M4 Pro 측정 결과
+
+20코어 GPU와 48GiB 통합 메모리를 갖춘 M4 Pro에서 **DFlash2를 켜면 짧은 Python 함수의 디코드 속도가 33.39토큰/초에서 79.69토큰/초로 2.39배 빨라졌습니다.** 수학 문제와 설명을 포함한 코드 생성도 빨라졌지만, 한국어와 영어로 개념을 설명하는 작업은 모두 느려졌습니다.
+
+| HTTP 작업 | DFlash2 끔 (토큰/초) | DFlash2 켬 (토큰/초) | 초안 토큰 채택률 |
+|---|---:|---:|---:|
+| 짧은 Python 함수 6개, 각 3회 | 33.39 | **79.69** | 94.1% |
+| **혼합 작업 종합 (아래 4개)** | **34.42** | **39.23** | **53.4%** |
+| Python 코드와 설명 | 34.89 | 49.84 | 59.8% |
+| 수학 문제 풀이 | 34.57 | 50.80 | 58.2% |
+| 한국어 설명 | 34.76 | 32.48 | 30.3% |
+| 영어 설명 | 33.50 | 31.83 | 36.3% |
+
+같은 서버에 한 번에 하나씩 요청을 보내고, 작업마다 DFlash2를 켜고 끄는 순서를 바꿨습니다. 추론과 프롬프트 캐시를 끄고 컨텍스트 262,144토큰을 슬롯 4개에 나눠 할당했습니다. 속도는 각 응답의 첫 토큰을 제외한 총 토큰 수를 서버 디코드 시간의 합으로 나눠 계산했습니다. 혼합 작업은 모두 256토큰 제한에 도달했고, 짧은 함수는 모두 512토큰 이내에 생성을 마쳤습니다. 프롬프트 처리까지 포함해 짧은 함수 18건을 생성하는 데 DFlash2를 끄면 49.63초, 켜면 27.69초가 걸렸습니다. 생성 코드의 정확성은 검증하지 않았습니다.
+
+초안 모델을 로드하지 않고 별도로 측정한 혼합 작업 속도는 34.40토큰/초였습니다. `llama-bench` 5회 평균은 512토큰 프롬프트 처리에서 **126.56토큰/초**, 128토큰 생성에서 **33.57토큰/초**였습니다. [측정 기록 보기](benchmarks/m4-pro.json)
 
 ## M1 Max 측정 결과
 

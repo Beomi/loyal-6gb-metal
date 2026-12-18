@@ -4,7 +4,7 @@
 
 This llama.cpp fork runs [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f) on Apple Silicon. The Metal backend loads TQ1_0 weights from the original GGUF and uses bitwise operations for single-token decoding.
 
-[Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [Benchmark data](benchmarks/m1-max.json)
+[Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [M4 Pro data](benchmarks/m4-pro.json) · [M1 Max data](benchmarks/m1-max.json)
 
 ## Build and run
 
@@ -63,6 +63,23 @@ The kernel converts activations to symmetric 8-bit integers. AND masks out zero 
 ### Candidate verification
 
 The engine reuses the packed weights and the Q3_K output cache across single-token decoding and multi-token verification. It fuses parts of recurrent state storage, normalization, the Hadamard transform, and activation quantization. With optional DFlash2 drafting, Loyal verifies the proposed tokens.
+
+## M4 Pro benchmarks
+
+On a 20-core GPU with 48 GiB of unified memory, **DFlash2 increased decoding speed from 33.39 to 79.69 tokens/s (2.39×) for short Python functions**. It also sped up the math and longer coding prompts, but slowed down both prose explanations.
+
+| HTTP workload | DFlash2 off (tokens/s) | DFlash2 on (tokens/s) | Draft tokens accepted |
+|---|---:|---:|---:|
+| Short Python functions, 6 prompts × 3 runs | 33.39 | **79.69** | 94.1% |
+| **Mixed workload, 4 prompts below** | **34.42** | **39.23** | **53.4%** |
+| Python code and explanation | 34.89 | 49.84 | 59.8% |
+| Math | 34.57 | 50.80 | 58.2% |
+| Korean explanation | 34.76 | 32.48 | 30.3% |
+| English explanation | 33.50 | 31.83 | 36.3% |
+
+We alternated which mode ran first on the same server, with one request at a time, thinking and prompt caching off, and 262,144 context tokens split across four slots. Rates exclude the first token of each response and use total server decode time. All mixed responses hit the 256-token limit. All short functions finished within 512 tokens. Including prompt processing, the 18 short requests took 49.63 seconds without drafting and 27.69 seconds with drafting. We did not test code correctness.
+
+In a separate run without the draft model loaded, the mixed workload reached 34.40 tokens/s. Over five runs, `llama-bench` averaged **126.56 tokens/s** for 512-token prompt processing and **33.57 tokens/s** for 128-token generation. [View the measurements](benchmarks/m4-pro.json).
 
 ## M1 Max benchmarks
 
