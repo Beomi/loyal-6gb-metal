@@ -30,6 +30,11 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             ->set_desc("Whether to include usage information in the stream"))
         ->set_desc("Additional options for streaming responses"));
 
+    if (common_get_env("LLAMA_DFLASH_ON_REQUEST") == "1") {
+        add((new field_bool("loyal_draft", params.loyal_draft))
+            ->set_desc("Use the DFlash2 model for this request and rebuild its prefix state"));
+    }
+
     add((new field_bool("cache_prompt", params.cache_prompt))
         ->set_desc("Re-use KV cache from a previous request if possible. This way the common prefix does not have to be re-processed, only the suffix that differs between the requests"));
 

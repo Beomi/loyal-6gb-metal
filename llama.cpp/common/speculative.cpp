@@ -204,6 +204,10 @@ struct common_speculative_impl {
 
     virtual ~common_speculative_impl() = default;
 
+    virtual bool select_dflash2(llama_seq_id /*seq_id*/, bool /*enable*/) {
+        return false;
+    }
+
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
@@ -1177,6 +1181,8 @@ public:
         }
     }
 
+    virtual bool wants_features(llama_seq_id /*seq_id*/) const { return true; }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -1214,7 +1220,7 @@ public:
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] < 0) {
+            if (i_batch_beg[seq_id] < 0 || !wants_features(seq_id)) {
                 continue;
             }
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
@@ -1630,6 +1636,50 @@ public:
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    std::vector<uint8_t> enabled;
+
+    bool select_dflash2(llama_seq_id seq_id, bool enable) override {
+        enabled[seq_id] = enable;
+        return true;
+    }
+
+    bool wants_features(llama_seq_id seq_id) const override {
+        return enabled[seq_id] != 0;
+    }
+
+    // Optional, calibrated for a seven-token DFlash2 draft on M1 Max. Only past
+    // rounds can change the decision to draft. Do not truncate a sampled prefix
+    // according to a token that was sampled later in the same round.
+    const bool adaptive = common_get_env("LLAMA_DFLASH_ADAPTIVE") == "1";
+
+    struct draft_history {
+        int   skip        = 0;
+        int   slow_probes = 0;
+        int   weak_rounds = 0;
+        int   proposed    = 0;
+        float balance     = 0.0f;
+
+        void record(int accepted) {
+            // Draft plus verification time, in units of a single target step.
+            constexpr float cost[8] = { 1.52f, 1.87f, 2.19f, 2.55f, 2.85f, 2.90f, 2.99f, 3.05f };
+            const float saved = float(1 + accepted) - cost[std::min(proposed, 7)];
+            balance = std::min(5.0f, 0.80f*balance + saved);
+            if (saved >= 0.0f) {
+                weak_rounds = 0;
+                slow_probes = 0;
+            } else if (++weak_rounds >= 3 && balance < -2.2f) {
+                skip = 5 << std::min(slow_probes, 3);
+                ++slow_probes;
+            }
+        }
+    };
+    std::vector<draft_history> history;
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool other) override {
+        if (adaptive && !other && params.n_max == 7) {
+            history[seq_id].record(n_accepted);
+        }
+    }
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -1639,6 +1689,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+        enabled.assign(n_seq, 1);
+        history.resize(n_seq);
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
@@ -1654,10 +1706,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
+            history[seq_id] = {};
             dflash2_seed[seq_id] = -1;
         }
 
-        common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq && enabled[seq_id]) {
+            common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1672,7 +1727,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
-            if (!dp.drafting) {
+            if (!dp.drafting || !enabled[seq_id]) {
+                continue;
+            }
+
+            if (adaptive && params.n_max == 7 && history[seq_id].skip > 0) {
+                --history[seq_id].skip;
                 continue;
             }
 
@@ -1783,6 +1843,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.clear();
                 if (sample) {
                     dp.result_q->clear();
+                }
+            }
+
+            if (adaptive && params.n_max == 7) {
+                history[seq_id].proposed = (int) result.size();
+                if (result.empty()) {
+                    history[seq_id].record(0);
                 }
             }
         }
@@ -2460,6 +2527,8 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_simple_config config;
+    const bool source_only = common_get_env("LLAMA_NGRAM_SOURCE_ONLY") == "1";
+    std::vector<size_t> prompt_sizes;
 
     common_speculative_impl_ngram_simple(
             const common_params_speculative & params, uint32_t n_seq,
@@ -2467,14 +2536,15 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE, n_seq, params.ngram_simple.size_m)
         , params(params.ngram_simple)
         , config(config)
+        , prompt_sizes(n_seq, 0)
     {
         SPC_TRC("%s", "adding speculative implementation 'ngram-simple'\n");
         SPC_TRC("- size_n=%d, size_m=%d, min_hits=%d\n",
                 this->params.size_n, this->params.size_m, this->params.min_hits);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        prompt_sizes.at(seq_id) = prompt.size();
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2491,7 +2561,40 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            if (!source_only) {
+                *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+                continue;
+            }
+
+            // Restrict speculative copies to the supplied text. The target still verifies each token.
+            const auto & tokens = *dp.prompt;
+            const size_t end = std::min(prompt_sizes[seq_id], tokens.size());
+            const size_t n = config.size_ngram;
+            if (n == 0 || end < n + 2*config.size_mgram || tokens.size() - end + 1 < n) {
+                continue;
+            }
+            const size_t pos = tokens.size() + 1 - n;
+            size_t best_len = n - 1;
+            size_t best = 0;
+            for (size_t j = end - n; j >= n; --j) {
+                if (tokens[j - 1] != dp.id_last || !std::equal(tokens.begin() + j - n, tokens.begin() + j - 1, tokens.begin() + pos)) {
+                    continue;
+                }
+                size_t len = n;
+                while (len < j && len < 128 && len < tokens.size() - end + 1 && tokens[j - 1 - len] == tokens[tokens.size() - len]) {
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best = j;
+                }
+            }
+            if (best > 0) {
+                // First verify a short match in a four-token batch. Grow only on a longer shared suffix.
+                const size_t limit = best_len < 2*n ? std::min<size_t>(3, config.size_mgram) : config.size_mgram;
+                const size_t count = std::min(limit, end - best);
+                dp.result->assign(tokens.begin() + best, tokens.begin() + best + count);
+            }
         }
     }
 
@@ -3524,6 +3627,17 @@ void common_speculative_free(common_speculative * spec) {
     }
 
     delete spec;
+}
+
+bool common_speculative_set_dflash2(common_speculative * spec, llama_seq_id seq_id, bool enabled) {
+    if (spec && seq_id >= 0 && seq_id < (llama_seq_id) spec->dparams.size()) {
+        for (auto & impl : spec->impls) {
+            if (impl->select_dflash2(seq_id, enabled)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 common_speculative_draft_params & common_speculative_get_draft_params(

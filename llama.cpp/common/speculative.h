@@ -81,6 +81,9 @@ struct common_speculative_draft_params {
     uint32_t seed = LLAMA_DEFAULT_SEED;
 };
 
+// Optional per-request DFlash2 selection. Set before processing any prompt rows.
+bool common_speculative_set_dflash2(common_speculative * spec, llama_seq_id seq_id, bool enabled);
+
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
 
 // optionally call once at the beginning of a new generation

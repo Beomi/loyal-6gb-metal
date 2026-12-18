@@ -1746,6 +1746,13 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.n_ctx             = params.n_ctx;
     cparams.n_seq_max         = params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
+    // Bound recurrent rollback storage when using the input as a draft.
+    if (common_get_env("LLAMA_NGRAM_REPLAY") == "1" &&
+            (!cparams.n_rs_seq || common_get_env("LLAMA_DFLASH_ON_REQUEST") == "1") &&
+            std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                      COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) != params.speculative.types.end()) {
+        cparams.n_rs_seq = std::max(cparams.n_rs_seq, std::min<uint32_t>(params.speculative.ngram_simple.size_m, 63));
+    }
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
     cparams.n_batch           = params.n_batch;

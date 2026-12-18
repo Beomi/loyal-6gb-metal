@@ -77,6 +77,7 @@ struct server_control_response {
 struct task_params {
     bool stream          = false;
     bool include_usage   = false;
+    bool loyal_draft     = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool return_tokens   = false;
     bool return_progress = false;

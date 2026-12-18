@@ -2080,6 +2080,20 @@ private:
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
+        if (common_get_env("LLAMA_DFLASH_ON_REQUEST") == "1" && spec && ctx_dft) {
+            const bool enable = task.params.loyal_draft && !task.is_child() && !task.is_parent();
+            if (common_speculative_set_dflash2(spec.get(), slot.id, enable)) {
+                // A standard request may have cached only the target state. Never mix
+                // those rows with a different request's draft state.
+                if (enable) {
+                    task.params.cache_prompt = false;
+                    slot.prompt_clear();
+                } else {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                }
+            }
+        }
+
         slot.task = std::make_unique<const server_task>(std::move(task));
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {

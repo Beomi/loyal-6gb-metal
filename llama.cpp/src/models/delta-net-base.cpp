@@ -234,7 +234,14 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
     ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
 
+    // A one-token ubatch commits its state, including a previous partial rollback. No new tokens are pending.
+    const bool direct = n_seq_tokens == 1 && inp->rs_in_place && n_seqs == 1;
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+        if (direct) {
+            return ggml_view_4d(ctx0, c, c->ne[0], c->ne[1], c->ne[2], n_seqs,
+                    c->nb[1], c->nb[2], c->nb[3], kv_head*c->nb[3]);
+        }
+
         // the gdn op can store the new inputs into these rows while it replays them, so it reads a copy
         return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs, nullptr, true), c->ne[0], c->ne[1], c->ne[2], n_seqs);
     };
@@ -279,7 +286,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
-    store_inputs();
+    if (!direct) {
+        store_inputs();
+    }
 
     return output;
 }

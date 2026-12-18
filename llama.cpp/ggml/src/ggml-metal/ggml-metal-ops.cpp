@@ -106,6 +106,7 @@ struct ggml_metal_op {
     ggml_metal_library_t lib;
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
+    bool tq1_is_mma = false;
     const ggml_tensor * tq1_input = nullptr;
     ggml_metal_buffer_id tq1_bits = {};
 
@@ -2800,8 +2801,21 @@ size_t ggml_metal_op_tq1_extra(const ggml_tensor * op) {
             a->ne[0] > UINT32_MAX/a->ne[1] || !ggml_is_contiguous(a) || !ggml_is_contiguous(b)) {
         return 0;
     }
+    // The padded 8-column matrix also fits the bit planes used by the fallback.
+    if (b->ne[1] >= 7) {
+        return (size_t) (a->ne[0]/256)*(2048*sizeof(ggml_fp16_t) + 8*sizeof(float));
+    }
     // Eight masks for each of eight bit planes and one FP32 scale per activation block.
     return (size_t) (a->ne[0]/256)*(64*sizeof(uint32_t) + sizeof(float))*b->ne[1];
+}
+
+static bool ggml_metal_tq1_can_mma(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    static const bool enabled = [] {
+        const char * v = std::getenv("GGML_METAL_TQ1_VERIFY");
+        return v && v[0] == '1' && v[1] == 0;
+    }();
+    return enabled && op->src[1]->ne[1] >= 7 && op->src[0]->ne[1]%16 == 0 &&
+           ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm;
 }
 
 // Pack a shared activation as its per-channel scale is applied. Keep the F32 output for other consumers.
@@ -2818,7 +2832,8 @@ static bool ggml_metal_tq1_mul_pack(ggml_metal_op_t ctx, int idx) {
             !ggml_is_contiguous(mul->src[0]) || !ggml_is_contiguous(mul->src[1])) {
         return false;
     }
-    const char * name = "kernel_tq1_mul_encode_q8";
+    const bool mma = ggml_metal_tq1_can_mma(ctx, next);
+    const char * name = mma ? "kernel_tq1_mul_encode_q8_mma" : "kernel_tq1_mul_encode_q8";
     auto pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
     auto bits = ggml_metal_encoder_tq1_scratch(ctx->enc, ggml_metal_op_tq1_extra(next));
     if (!pipeline.pipeline || !bits.metal) {
@@ -2835,6 +2850,7 @@ static bool ggml_metal_tq1_mul_pack(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(ctx->enc, bits, 3);
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, mul->ne[0]/256, mul->ne[1], 1, 256, 1, 1);
 
+    ctx->tq1_is_mma = mma;
     ctx->tq1_input = mul;
     ctx->tq1_bits  = bits;
     return true;
@@ -2874,9 +2890,10 @@ static int ggml_metal_op_tq1_popcount(ggml_metal_op_t ctx, int idx, ggml_tensor 
         "kernel_mul_mv_tq1_popcount_add_7",
         "kernel_mul_mv_tq1_popcount_add_8",
     };
-    const char * name_v = (n_fuse > 1 ? names_add : names)[cols - 1];
+    const bool mma = ggml_metal_tq1_can_mma(ctx, op);
+    const char * name_v = mma ? "kernel_tq1_q8_mma" : (n_fuse > 1 ? names_add : names)[cols - 1];
     auto pv = ggml_metal_library_compile_pipeline(ctx->lib, name_v, name_v, nullptr);
-    if (!pv.pipeline) {
+    if (!pv.pipeline || (mma && ggml_metal_pipeline_max_theads_per_threadgroup(pv) < 256)) {
         return 0;
     }
 
@@ -2886,10 +2903,10 @@ static int ggml_metal_op_tq1_popcount(ggml_metal_op_t ctx, int idx, ggml_tensor 
     uint32_t shape[2] = { (uint32_t) (a->ne[0]/256), (uint32_t) a->ne[1] };
     ggml_metal_encoder_t enc = ctx->enc;
 
-    if (ctx->tq1_input == op->src[1]) {
+    if (ctx->tq1_input == op->src[1] && ctx->tq1_is_mma == mma) {
         tmp = ctx->tq1_bits;
     } else {
-        const char * name_q = "kernel_tq1_encode_q8";
+        const char * name_q = mma ? "kernel_tq1_encode_q8_mma" : "kernel_tq1_encode_q8";
         auto pq = ggml_metal_library_compile_pipeline(ctx->lib, name_q, name_q, nullptr);
         if (!pq.pipeline) {
             return 0;
@@ -2897,7 +2914,7 @@ static int ggml_metal_op_tq1_popcount(ggml_metal_op_t ctx, int idx, ggml_tensor 
         ggml_metal_encoder_set_pipeline(enc, pq);
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 0);
         ggml_metal_encoder_set_buffer(enc, tmp, 1);
-        ggml_metal_encoder_dispatch_threadgroups(enc, shape[0]*cols, 1, 1, 256, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, shape[0], cols, 1, 256, 1, 1);
         ggml_metal_op_concurrency_reset(ctx);
     }
 
@@ -2906,8 +2923,14 @@ static int ggml_metal_op_tq1_popcount(ggml_metal_op_t ctx, int idx, ggml_tensor 
     ggml_metal_encoder_set_buffer(enc, tmp, 1);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst), 2);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(res), 4);
-    ggml_metal_encoder_set_bytes(enc, shape, sizeof(shape), 3);
-    ggml_metal_encoder_dispatch_threadgroups(enc, shape[1]/4, 1, 1, 32, 2, 1);
+    if (mma) {
+        uint32_t dims[4] = {shape[0], shape[1], (uint32_t) cols, (uint32_t) (n_fuse > 1)};
+        ggml_metal_encoder_set_bytes(enc, dims, sizeof(dims), 3);
+        ggml_metal_encoder_dispatch_threadgroups(enc, shape[1]/16, 1, 1, 32, 8, 1);
+    } else {
+        ggml_metal_encoder_set_bytes(enc, shape, sizeof(shape), 3);
+        ggml_metal_encoder_dispatch_threadgroups(enc, shape[1]/4, 1, 1, 32, 2, 1);
+    }
     return n_fuse;
 }
 
@@ -2941,6 +2964,78 @@ static bool ggml_metal_op_q3_packed(ggml_metal_op_t ctx, const ggml_tensor * op)
     return true;
 }
 
+// Reuse the existing seven-bit representation for medium-sized verification
+// batches. A SIMD group computes 16 rows by 16, 24 or 32 positions.
+static bool ggml_metal_tq1_batch(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+    if (!ggml_metal_use_tq1_decode() || b->ne[1] <= 8 || b->ne[1] > 256 ||
+            !ggml_metal_device_get_props(ctx->dev)->has_simdgroup_mm ||
+            !ggml_is_matrix(a) || !ggml_is_matrix(b) || a->type != GGML_TYPE_TQ1_0 ||
+            b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+            a->ne[0] <= 0 || a->ne[0]%256 != 0 || a->ne[1] <= 0 || a->ne[1]%16 != 0 ||
+            a->ne[0] > UINT32_MAX/a->ne[1] || a->ne[0] > UINT32_MAX/256 ||
+            !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(op) ||
+            a->view_src || op->view_src || !a->buffer ||
+            ggml_backend_buffer_get_usage(a->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        return false;
+    }
+    const ggml_prec prec = ggml_prec_get_src(op, 1);
+    if (prec != GGML_PREC_UNDEFINED && prec < GGML_PREC_F16) {
+        return false;
+    }
+
+    const uint32_t n = b->ne[1];
+    const uint32_t nb = a->ne[0]/256;
+    const uint32_t rows = a->ne[1];
+    const uint32_t groups = (n + 31)/32;
+    const uint32_t tiles = (n + 8*groups - 1)/(8*groups);
+    uint32_t shape[4] = { nb, rows, n, tiles };
+    static const char * kernels[] = { "kernel_tq1_batch_16", "kernel_tq1_batch_24", "kernel_tq1_batch_32" };
+    const char * name = kernels[tiles - 2];
+    const auto tile = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    if (!tile.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(tile) < 128) {
+        return false;
+    }
+    const auto masks = ggml_metal_buffer_decode_weights((ggml_metal_buffer_t) a->buffer->context, a);
+    if (!masks.metal) {
+        return false;
+    }
+
+    // The graph is immutable during encoding. All consumers of this tensor see
+    // the same column count, so this cannot alias a one-to-eight-column buffer.
+    if (ctx->tq1_input != b) {
+        const char * pack_name = "kernel_tq1_batch_pack";
+        const auto pack = ggml_metal_library_compile_pipeline(ctx->lib, pack_name, pack_name, nullptr);
+        if (!pack.pipeline || ggml_metal_pipeline_max_theads_per_threadgroup(pack) < 256) {
+            return false;
+        }
+        const auto tmp = ggml_metal_encoder_tq1_scratch(ctx->enc, size_t(groups)*tiles*8*nb*256*sizeof(ggml_fp16_t));
+        if (!tmp.metal) {
+            return false;
+        }
+        if (ctx->tq1_input != nullptr) {
+            ggml_metal_op_concurrency_reset(ctx);
+        }
+        ggml_metal_encoder_set_pipeline(ctx->enc, pack);
+        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(b), 0);
+        ggml_metal_encoder_set_buffer(ctx->enc, tmp, 1);
+        ggml_metal_encoder_set_bytes(ctx->enc, shape, sizeof(shape), 2);
+        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, nb, groups*tiles*8, 1, 256, 1, 1);
+        ggml_metal_op_concurrency_reset(ctx);
+        ctx->tq1_is_mma = false;
+        ctx->tq1_input = b;
+        ctx->tq1_bits = tmp;
+    }
+    ggml_metal_encoder_set_pipeline(ctx->enc, tile);
+    ggml_metal_encoder_set_buffer(ctx->enc, masks, 0);
+    ggml_metal_encoder_set_buffer(ctx->enc, ctx->tq1_bits, 1);
+    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(op), 2);
+    ggml_metal_encoder_set_bytes(ctx->enc, shape, sizeof(shape), 3);
+    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, rows/16, groups, 1, 32, 4, 1);
+    return true;
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -2954,6 +3049,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     }
 
     if (op->src[0]->type == GGML_TYPE_TQ1_0) {
+        if (ggml_metal_tq1_batch(ctx, op)) {
+            return 1;
+        }
+
         const int n_fuse = ggml_metal_op_tq1_popcount(ctx, idx, op);
         if (n_fuse > 0) {
             return n_fuse;
@@ -5000,6 +5099,7 @@ static bool ggml_metal_tq1_rms_fwht(ggml_metal_op_t ctx, int idx, float eps) {
     ggml_metal_encoder_set_buffer(ctx->enc, bits, 6);
     ggml_metal_encoder_set_bytes(ctx->enc, &eps, sizeof(eps), 7);
     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 5, 1, 1, 1024, 1, 1);
+    ctx->tq1_is_mma = false;
     ctx->tq1_input = mul;
     ctx->tq1_bits  = bits;
     return true;
