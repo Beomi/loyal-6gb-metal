@@ -236,8 +236,19 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     // A one-token ubatch commits its state, including a previous partial rollback. No new tokens are pending.
     const bool direct = n_seq_tokens == 1 && inp->rs_in_place && n_seqs == 1;
+    bool read_in_place = direct;
+#if defined(GGML_USE_METAL)
+    // A single sequence in its own cache cell has no rows to move. The
+    // replay operation reads the pending tensors before store_inputs()
+    // replaces them. Its state destination is a separate allocation.
+    if (n_seq_tokens >= 2 && n_seq_tokens <= 8 && n_seq_tokens <= n_pend &&
+            inp->rs_in_place && n_seqs == 1 && model.layers[il].wqkv &&
+            model.layers[il].wqkv->type == GGML_TYPE_TQ1_0) {
+        read_in_place = true;
+    }
+#endif
     const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
-        if (direct) {
+        if (read_in_place) {
             return ggml_view_4d(ctx0, c, c->ne[0], c->ne[1], c->ne[2], n_seqs,
                     c->nb[1], c->nb[2], c->nb[3], kv_head*c->nb[3]);
         }

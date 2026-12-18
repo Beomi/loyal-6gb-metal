@@ -3271,18 +3271,24 @@ kernel void kernel_mul_mv_nvfp4_f32(
 kernel void kernel_q3_K_pack_weights(
         device const block_q3_K * x,
         device ushort * dst,
-        constant uint & count,
+        constant uint2 & shape,
         uint i [[thread_position_in_grid]]) {
-    const uint ib = i/16;
+    const uint count = shape.x;
+    const uint rows  = shape.y;
+    const uint nb    = count/rows;
+    const uint ib    = i/16;
     if (ib >= count) {
         return;
     }
     const ushort l = i%16;
+    // Block-major order keeps adjacent rows beside each other for both kernels.
+    const uint bi  = (ib%nb)*rows + ib/nb;
+    const uint idx = bi*16 + l;
     device const block_q3_K & b = x[ib];
     const ushort s = ((b.scales[l%8] >> (4*(l/8))) & 15) | (((b.scales[8 + l%4] >> (2*(l/4))) & 3) << 4);
-    ((device char *) (dst + 48*count))[i] = (char) (int(s) - 32);
+    ((device char *) (dst + 48*count))[idx] = (char) (int(s) - 32);
     if (l == 0) {
-        ((device half *) (dst + 56*count))[ib] = b.d;
+        ((device half *) (dst + 56*count))[bi] = b.d;
     }
 
     ushort codes[16];
@@ -3297,7 +3303,11 @@ kernel void kernel_q3_K_pack_weights(
         FOR_UNROLL (short j = 0; j < 5; ++j) {
             v |= codes[5*part + j] << (3*j);
         }
-        dst[i + part*16*count] = v;
+        if (part < 2) {
+            dst[2*idx + part] = v;
+        } else {
+            dst[32*count + idx] = v;
+        }
     }
 }
 
@@ -3329,12 +3339,12 @@ kernel void kernel_mul_mv_packed_q3_K(
             v[j] *= 1.0f/float(1u << (3*(j%5)));
         }
         FOR_UNROLL (short r = 0; r < nr; ++r) {
-            const uint bi = (first + r)*nb + ib;
+            const uint bi = ib*shape.y + first + r;
             const uint idx = bi*16 + col;
             float acc = bias;
             const float d = float(scales[idx])*float(deltas[bi]);
             FOR_UNROLL (short part = 0; part < 3; ++part) {
-                const ushort val = data[idx + part*count*16];
+                const ushort val = part < 2 ? data[2*idx + part] : data[32*count + idx];
                 FOR_UNROLL (short j = 0; j < 5; ++j) {
                     acc += float(val & (7u << (3*j)))*v[5*part + j];
                 }
@@ -3347,6 +3357,83 @@ kernel void kernel_mul_mv_packed_q3_K(
         const float total = simd_sum(sum[r]);
         if (lane == 0) {
             out[first + r] = total;
+        }
+    }
+}
+
+// The eight positions of a verification block use the same cache as single
+// token decoding. Keep the accumulation order of the Q3_K Metal matrix kernel.
+kernel void kernel_tq1_head_q3_K(
+        device const ushort * data,
+        device const float * y,
+        device float * out,
+        constant uint4 & shape,
+        uint group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short nr  = 5;
+    constexpr short nsg = 8;
+    const uint nb = shape.x;
+    const uint count = shape.y*nb;
+    const uint first = group*8*nr;
+    const ushort fm = ((lane/4) & 4) + ((lane/2)%4);
+    const ushort fn = ((lane/4) & 2)*2 + (lane%2)*2;
+    device const char * scales = (device const char *) (data + 48*count);
+    device const half * deltas = (device const half *) (data + 56*count);
+    const uint c0 = min(uint(fn), shape.z - 1);
+    const uint c1 = min(uint(fn + 1), shape.z - 1);
+    threadgroup float2 partials[nsg*nr*32];
+    simdgroup_float8x8 sums[nr];
+    FOR_UNROLL (short r = 0; r < nr; ++r) {
+        sums[r] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+    for (uint g = sg; g < nb*4; g += nsg) {
+        const uint offset = g*64 + fm*8;
+        device const float * q0 = y + c0*nb*256 + offset;
+        device const float * q1 = y + c1*nb*256 + offset;
+        simdgroup_float8x8 b[8];
+        FOR_UNROLL (short j = 0; j < 8; ++j) {
+            b[j].thread_elements()[0] = q0[j];
+            b[j].thread_elements()[1] = q1[j];
+        }
+        FOR_UNROLL (short r = 0; r < nr; ++r) {
+            const uint bi = (g/4)*shape.y + first + r*8 + fm;
+            const uint idx = 16*bi + (g%4)*4 + fn/2;
+            const float d = float(scales[idx])*float(deltas[bi]);
+            ushort qs[3];
+            FOR_UNROLL (short u = 0; u < 3; ++u) {
+                qs[u] = u < 2 ? data[2*idx + u] : data[32*count + idx];
+            }
+            const ushort tail = (qs[0] >> 15) | ((qs[1] >> 14) & 2) | ((qs[2] >> 13) & 4);
+            float w[16];
+            FOR_UNROLL (short j = 0; j < 15; ++j) {
+                constexpr ushort mask = 7;
+                const ushort shift = 3*(j%5);
+                w[j] = d*float(qs[j/5] & (mask << shift))*(1.0f/(1 << shift)) - 4.0f*d;
+            }
+            w[15] = d*(float(tail) - 4.0f);
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                simdgroup_float8x8 a;
+                a.thread_elements()[0] = w[j];
+                a.thread_elements()[1] = w[j + 8];
+                simdgroup_multiply_accumulate(sums[r], a, b[j], sums[r]);
+            }
+        }
+    }
+    FOR_UNROLL (short r = 0; r < nr; ++r) {
+        partials[(r*nsg + sg)*32 + lane] = float2(sums[r].thread_elements()[0], sums[r].thread_elements()[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < nr) {
+        float2 sum = 0.0f;
+        FOR_UNROLL (short i = 0; i < nsg; ++i) {
+            sum += partials[(sg*nsg + i)*32 + lane];
+        }
+        const uint row = first + sg*8 + fm;
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            if (uint(fn + e) < shape.z) {
+                out[(fn + e)*shape.y + row] = sum[e];
+            }
         }
     }
 }
@@ -3559,7 +3646,7 @@ inline float tq1_fwht_tile(float v, threadgroup float * tile, ushort tid, ushort
 }
 
 // After preflight the only consumer is a TQ1 projection in this encoder.
-template<bool recurrent>
+template<bool recurrent, bool mma = false, bool save = false, bool attention = false>
 kernel void kernel_tq1_transform(
         device const float * x,
         device const float * gain,
@@ -3567,14 +3654,37 @@ kernel void kernel_tq1_transform(
         device const float * signs,
         device uint * bits,
         constant float & eps,
-        uint group [[threadgroup_position_in_grid]],
+        device const float * key,
+        device const float * val,
+        device const float * g,
+        device const float * beta,
+        device float * pk,
+        device float * pv,
+        device float * pg,
+        device float * pb,
+        uint2 gid [[threadgroup_position_in_grid]],
+        uint2 grid [[threadgroups_per_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint group = gid.x;
+    const uint col   = gid.y;
+    x += (recurrent || attention ? 6144 : 17408)*col;
+    y += (attention ? 12288 : recurrent ? 6144 : 17408)*col;
     threadgroup float4 values[256];
     threadgroup float * tile = (threadgroup float *) values;
     threadgroup float mx[32];
     const uint idx = group*1024 + tid;
+    if (save) {
+        if (idx < 2048) {
+            pk[col*2048 + idx] = key[col*2048 + idx];
+        }
+        pv[col*6144 + idx] = val[col*10240 + idx];
+        if (idx < 48) {
+            pg[col*48 + idx] = g[col*48 + idx];
+            pb[col*48 + idx] = beta[col*48 + idx];
+        }
+    }
     float v;
     if (recurrent) {
         if (tid < 256) {
@@ -3592,21 +3702,32 @@ kernel void kernel_tq1_transform(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         v = tile[tid];
+    } else if (attention) {
+        const float z = y[(idx/256)*512 + idx%256];
+        const float gate = simd_shuffle(1.0f/(1.0f + exp(-z)), lane);
+        v = (x[idx]*gate)*(1.0f/32.0f);
     } else {
         const float a = x[idx];
         const float silu = a/(1.0f + exp(-a));
         v = (silu*y[idx])*(1.0f/32.0f);
     }
     v = tq1_fwht_tile(v, tile, tid, lane, sg)*signs[idx];
-    tq1_write_bits<false>(v, mx + (sg/8)*8, bits, idx/256, tid%256, lane, sg%8, recurrent ? 24 : 68, 1, 0);
+    const uint nb = grid.x*4;
+    tq1_write_bits<mma>(v, mx + (sg/8)*8, bits, idx/256 + col*nb, tid%256, lane, sg%8, nb, grid.y, col);
 }
 
 typedef decltype(kernel_tq1_transform<true>) kernel_tq1_transform_t;
 template [[host_name("kernel_tq1_gdn_fwht")]]    kernel kernel_tq1_transform_t kernel_tq1_transform<true>;
 template [[host_name("kernel_tq1_swiglu_fwht")]] kernel kernel_tq1_transform_t kernel_tq1_transform<false>;
+template [[host_name("kernel_tq1_swiglu_fwht_mma")]] kernel kernel_tq1_transform_t kernel_tq1_transform<false, true>;
+template [[host_name("kernel_tq1_save_fwht")]]     kernel kernel_tq1_transform_t kernel_tq1_transform<true, false, true>;
+template [[host_name("kernel_tq1_save_fwht_mma")]] kernel kernel_tq1_transform_t kernel_tq1_transform<true, true, true>;
+template [[host_name("kernel_tq1_attn_fwht")]]     kernel kernel_tq1_transform_t kernel_tq1_transform<false, false, false, true>;
+template [[host_name("kernel_tq1_attn_fwht_mma")]] kernel kernel_tq1_transform_t kernel_tq1_transform<false, true, false, true>;
 
 // Qwen 5120-wide decode: compute the common RMS in each 1024-value Hadamard tile.
-kernel void kernel_tq1_rms_fwht_q8(
+template<bool mma>
+kernel void kernel_tq1_rms_fwht_q8_impl(
         device const float4 * x,
         device const float4 * gain,
         device const float * signs,
@@ -3615,10 +3736,17 @@ kernel void kernel_tq1_rms_fwht_q8(
         device float * dst,
         device uint * bits,
         constant float & eps,
-        uint group [[threadgroup_position_in_grid]],
+        uint2 gid [[threadgroup_position_in_grid]],
+        uint2 grid [[threadgroups_per_grid]],
         ushort tid [[thread_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint group = gid.x;
+    const uint col   = gid.y;
+    x += 1280*col;
+    normalized += 5120*col;
+    raw += 5120*col;
+    dst += 5120*col;
     threadgroup float tile[1024];
     threadgroup float partial[32];
     threadgroup float mx[32];
@@ -3645,8 +3773,12 @@ kernel void kernel_tq1_rms_fwht_q8(
     }
     v *= signs[idx];
     dst[idx] = v;
-    tq1_write_bits<false>(v, mx + (sg/8)*8, bits, idx/256, tid%256, lane, sg%8, 20, 1, 0);
+    tq1_write_bits<mma>(v, mx + (sg/8)*8, bits, idx/256 + col*grid.x*4, tid%256, lane, sg%8, 20, grid.y, col);
 }
+
+typedef decltype(kernel_tq1_rms_fwht_q8_impl<false>) kernel_tq1_rms_fwht_q8_t;
+template [[host_name("kernel_tq1_rms_fwht_q8")]]     kernel kernel_tq1_rms_fwht_q8_t kernel_tq1_rms_fwht_q8_impl<false>;
+template [[host_name("kernel_tq1_rms_fwht_q8_mma")]] kernel kernel_tq1_rms_fwht_q8_t kernel_tq1_rms_fwht_q8_impl<true>;
 
 // Each lane computes two adjacent columns of five output tiles.
 inline void tq1_matrix_codes(

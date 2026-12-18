@@ -547,3 +547,75 @@ kernel void kernel_tq1_recurrent_inputs(
 typedef decltype(kernel_tq1_recurrent_inputs<false>) kernel_tq1_recurrent_inputs_t;
 template [[host_name("kernel_tq1_rec_front")]]        kernel kernel_tq1_recurrent_inputs_t kernel_tq1_recurrent_inputs<false>;
 template [[host_name("kernel_tq1_rec_front_replay")]] kernel kernel_tq1_recurrent_inputs_t kernel_tq1_recurrent_inputs<true>;
+
+// Stage the accepted history and the uncommitted block in token order.
+// A lane owns all time steps of the same four channels, including overlapping reads.
+kernel void kernel_tq1_window(
+        device float4 * hist,
+        device const int * cols,
+        device const float4 * x,
+        constant uint2 & cfg,
+        uint i [[thread_position_in_grid]]) {
+    const int top = int(cfg.x) - 1;
+    const float4 a = hist[2560*clamp(cols[0], 0, top) + i];
+    const float4 b = hist[2560*clamp(cols[1], 0, top) + i];
+    const float4 c = hist[2560*clamp(cols[2], 0, top) + i];
+    hist[i]        = a;
+    hist[2560 + i] = b;
+    hist[5120 + i] = c;
+    for (uint t = 0; t < cfg.y; ++t) {
+        hist[(t + 3)*2560 + i] = x[t*2560 + i];
+    }
+}
+
+// The stored window is also the convolution input. Normalize the Q and K
+// heads before writing them and retain all four pending inputs for replay.
+kernel void kernel_tq1_window_eval(
+        device const float4 * hist,
+        device const float4 * w,
+        device const float * a,
+        device const float * b,
+        device const float * dt,
+        device const float * rate,
+        device float4 * q,
+        device float4 * k,
+        device float4 * v,
+        device float * g,
+        device float * beta,
+        constant float2 & params,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint t = group.y;
+    if (group.x == 20) {
+        const uint j = sg*32 + lane;
+        if (j < 48) {
+            const uint idx = t*48 + j;
+            const float u = a[idx] + dt[j];
+            const float sp = select(ggml_metal_log1p(precise::exp(u)), u, u > 20.0f);
+            g[idx] = sp*rate[j];
+            beta[idx] = 1.0f/(1.0f + exp(-b[idx]));
+        }
+        return;
+    }
+
+    const uint head = group.x*4 + sg;
+    const uint i = head*32 + lane;
+    const uint x = t*2560 + i;
+    const float4 h0 = hist[x];
+    const float4 h1 = hist[x + 2560];
+    const float4 h2 = hist[x + 5120];
+    const float4 h3 = hist[x + 7680];
+    float4 out;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        const float s = dot(float4(h0[j], h1[j], h2[j], h3[j]), w[4*i + j]);
+        out[j] = s/(1.0f + exp(-s));
+    }
+    if (head < 32) {
+        const float norm = simd_sum(dot(out, out));
+        const float scale = 1.0f/sqrt(norm/128.0f + params.x);
+        (head < 16 ? q : k)[t*512 + i%512] = (out*scale)*params.y;
+    } else {
+        v[x - 1024] = out;
+    }
+}

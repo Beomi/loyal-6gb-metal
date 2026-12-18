@@ -2394,15 +2394,15 @@ struct ggml_metal_buffer_id ggml_metal_buffer_decode_weights(ggml_metal_buffer_t
             const uint32_t blocks = (uint32_t) (ggml_nelements(t)/256);
             const bool head = t->type == GGML_TYPE_Q3_K;
             const uint32_t rows = (uint32_t) t->ne[1];
-            if (!head && (!rows || rows%4 || !blocks || blocks%rows)) {
+            if (!rows || !blocks || blocks%rows || (!head && rows%4)) {
                 return res;
             }
             // TQ1 stores one byte per five weights, then five FP16 scales per group.
             const uint32_t groups = head ? 0 : (blocks/rows)*((rows + 4)/5);
             const size_t size = head ? (size_t) blocks*(112 + sizeof(ggml_fp16_t))
                                      : (size_t) groups*(256 + 5*sizeof(ggml_fp16_t));
-            // The TQ1 permutation also depends on the matrix shape.
-            const uintptr_t desc[] = {(uintptr_t) t->data, blocks, head ? 0u : rows};
+            // Both permutations depend on the matrix shape.
+            const uintptr_t desc[] = {(uintptr_t) t->data, blocks, rows};
             NSData * key = [NSData dataWithBytes:desc length:sizeof(desc)];
             id<MTLBuffer> mem = buf->decode_cache[key];
             if (mem) {
@@ -2451,7 +2451,7 @@ struct ggml_metal_buffer_id ggml_metal_buffer_decode_weights(ggml_metal_buffer_t
             [enc setBuffer:src.metal offset:src.offs atIndex:0];
             [enc setBuffer:mem offset:0 atIndex:1];
             const uint32_t dims[] = {blocks, rows};
-            [enc setBytes:dims length:(head ? sizeof(blocks) : sizeof(dims)) atIndex:2];
+            [enc setBytes:dims length:sizeof(dims) atIndex:2];
             [enc dispatchThreadgroups:MTLSizeMake(head ? (blocks + 15)/16 : groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding];
             [cb commit];

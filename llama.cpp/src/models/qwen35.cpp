@@ -413,9 +413,9 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
 
 #if defined(GGML_USE_METAL)
-    // Schedule projections with the same Hadamard input together on one-token decode.
+    // Schedule projections with the same Hadamard input together for short decode batches.
     // Both projections then read the same quantized input while it is still available.
-    if (n_seq_tokens == 1 && n_seqs == 1 && model.layers[il].wqkv && model.layers[il].wqkv_gate &&
+    if (n_seq_tokens <= 8 && n_seqs == 1 && model.layers[il].wqkv && model.layers[il].wqkv_gate &&
             model.layers[il].wqkv->type == GGML_TYPE_TQ1_0 && model.layers[il].wqkv_gate->type == GGML_TYPE_TQ1_0) {
         ggml_build_forward_expand(gf, qkv_mixed);
         ggml_build_forward_expand(gf, z);
