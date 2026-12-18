@@ -2,9 +2,9 @@
 
 [English](README.md) · **한국어**
 
-[![소개 영상: 삼진 Metal 엔진의 동작 원리와 속도 (2분 44초)](media/loyal-6gb-metal-intro.jpg)](media/loyal-6gb-metal-intro.mp4)
+https://github.com/user-attachments/assets/601463c0-63a2-4781-80ea-19d5349159f1
 
-▶ [소개 영상 보기 (2분 44초, 영어)](media/loyal-6gb-metal-intro.mp4): 비트 연산으로 삼진 가중치를 디코딩하는 방식과 M1 Max·M4 Pro에서 llama.cpp와 비교한 속도를 설명합니다.
+2분 44초 분량의 영어 소개 영상입니다. 비트 연산으로 삼진 가중치를 디코딩하는 방식과 M1 Max·M4 Pro에서 llama.cpp와 비교한 속도를 설명합니다 ([MP4](media/loyal-6gb-metal-intro.mp4)).
 
 [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f)를 Apple Silicon에서 실행하는 llama.cpp 포크입니다. Metal 백엔드는 원본 GGUF의 TQ1_0 삼진 가중치를 읽고, 한 토큰씩 생성할 때 비트 연산으로 내적을 계산합니다.
 
