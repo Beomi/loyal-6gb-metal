@@ -2,39 +2,36 @@
 
 **English** · [한국어](README.ko.md)
 
-Run [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f) locally on a Mac. This llama.cpp fork includes Metal kernels for ternary weights, an inference server, a per-user launchd service, and local connections for Codex CLI and Claude Code. We tested it on an Apple M1 Max.
+This llama.cpp fork runs [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f) on Apple Silicon. The Metal backend loads TQ1_0 weights from the original GGUF and uses bitwise operations for single-token decoding.
 
-[Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [LaunchAgent template](deployment/com.local.loyal-6gb.plist.in) · [Benchmark data](benchmarks/m1-max.json)
+[Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [Benchmark data](benchmarks/m1-max.json)
 
-## How it works
+## Build and run
 
-For each input column, Metal packs five ternary weights from adjacent output rows into one byte. It keeps the five original FP16 scale factors for each group of 256 columns. The GGUF file stays unchanged.
+Use an Apple Silicon Mac with Xcode Command Line Tools, CMake, and Python 3. Install the Hugging Face CLI (`hf`) to download the model. Run these commands from the repository root.
 
-During single-token decoding, the kernel converts activations to symmetric 8-bit integers. It masks out zero weights with AND, flips the sign for negative weights with XOR, and counts set bits in each bit plane to compute dot products. Scaling and normalization use floating-point arithmetic.
-
-The same packed weights serve both single-token decoding and verification of multiple candidates. The Metal kernels fuse parts of recurrent state storage, normalization, the Hadamard transform, and activation quantization. Both paths share one Q3_K output cache. When DFlash2 is enabled, Loyal verifies the tokens proposed by the draft model.
-
-## Build and test
-
-You need an Apple Silicon Mac, Xcode Command Line Tools, CMake, and Python 3. Install the Hugging Face CLI (`hf`) to download the model. Run the commands below from the repository root.
+### 1. Build the engine
 
 ```sh
 ./build.sh
 python3 validation/check-penalties.py llama.cpp
 python3 validation/check-top-k.py llama.cpp
-python3 validation/check-startup.py
-python3 validation/check-draft-start.py
-python3 validation/check-cli.py
 ```
 
-The build script checks the [web UI archive checksum](vendor/SHA256SUMS), then builds in Release mode with Metal, Accelerate, and native CPU optimizations. It runs the sampler tests and the TQ1_0 tests on both CPU and Metal. The server and benchmark binaries are in `llama.cpp/build/bin/`.
+[build.sh](build.sh) verifies the [web UI checksum](vendor/SHA256SUMS) and builds the Release binaries in `llama.cpp/build/bin/` with Metal, Accelerate, and native CPU optimizations. It also runs the sampler tests and the TQ1_0 tests on CPU and Metal.
 
-### Download the model and run locally
+### 2. Download and verify the model
 
 ```sh
 hf download LoyalAI/loyal-6gb loyal-6gb.gguf --revision "$(cat model/REVISION)" --local-dir model
 (cd model && shasum -a 256 -c SHA256SUMS)
+```
 
+The GGUF file is 6.16 GB. Allow additional memory for packed weights, the KV cache, recurrent state, and temporary buffers.
+
+### 3. Start the local server
+
+```sh
 GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
   ./llama.cpp/build/bin/llama-server \
   --model model/loyal-6gb.gguf --alias loyal --ctx-size 262144 \
@@ -43,71 +40,35 @@ GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
   --ubatch-size 256 --host 127.0.0.1 --port 18080
 ```
 
-This command listens on IPv4 loopback only. If the service is already running on port 18080, skip the manual server launch. The 6.16 GB figure is the size of the model file. At runtime, allow additional memory for packed weights, the KV cache, recurrent state, and temporary buffers.
-
-## Run at login with launchd
-
-The following example installs a LaunchAgent on a fresh Mac with Tailscale. It uses port 18080 if available and falls back to 28080. Back up any existing installation or plist first. The script stops if the plist exists, and `prepare.py` refuses to overwrite an existing directory.
-
-The service runs while you are logged in and the Mac is awake.
+This command listens on IPv4 loopback only. If Loyal is already running on port 18080, skip the launch step. Send a request to the `loyal` model from another terminal.
 
 ```sh
-(
-set -eu
-dest="$HOME/.local/share/loyal-6gb"
-label=com.local.loyal-6gb
-plist="$HOME/Library/LaunchAgents/$label.plist"
-test ! -e "$plist"
-ip="$(tailscale ip -4 | head -n 1)"
-port=18080
-if /usr/sbin/lsof -nP -iTCP:18080 -sTCP:LISTEN >/dev/null; then port=28080; fi
-if /usr/sbin/lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null; then echo "Port in use"; exit 1; fi
-python3 deployment/prepare.py --tailscale-ip "$ip" --port "$port" --output "$dest"
-install -m 700 llama.cpp/build/bin/llama-server "$dest/bin/llama-server"
-cp model/loyal-6gb.gguf "$dest/model/"
-mkdir -p "$HOME/Library/LaunchAgents"
-install -m 600 "$dest/$label.plist" "$plist"
-plutil -lint "$plist"
-launchctl bootstrap "gui/$(id -u)" "$plist"
-)
+curl --noproxy '*' -fsS http://127.0.0.1:18080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"loyal","messages":[{"role":"user","content":"What is 8 times 7?"}],"chat_template_kwargs":{"enable_thinking":false},"max_tokens":64}'
 ```
 
-If you installed the Tailscale Mac app, you can replace `tailscale` with `/Applications/Tailscale.app/Contents/MacOS/Tailscale`. Once the server is ready, run `~/.local/share/loyal-6gb/status.sh` to check it.
+The example disables thinking for a short answer. To keep reasoning within a budget, replace the `chat_template_kwargs` field with `"reasoning_budget_tokens": 256` and raise `max_tokens` to leave room for the answer. The server reuses a common prompt prefix when a compatible state is available.
 
-The server listens on IPv4 and IPv6 loopback and the specified Tailscale IPv4 address. **The server has no API key configured.** Use Tailscale access controls to restrict which devices can reach the port.
+## How the Metal backend works
 
-### Connect Codex CLI and Claude Code
+### Weight packing
 
-Install the CLI you want to use. To load the [shell aliases](cli/aliases.zsh), add this line to `~/.zshrc` and open a new shell. If you already use either alias, save its current definition first.
+Five ternary weights have 243 possible combinations, so they fit in one byte. For each input column, the [packing kernel](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) groups five adjacent output rows and preserves five FP16 scale factors per 256 columns. The GGUF stays unchanged.
 
-```sh
-source "$HOME/.local/share/loyal-6gb/cli/aliases.zsh"
-```
+### Single-token decoding
 
-Run `codexl` for Codex CLI or `claudel` for Claude Code. Each alias keeps its settings and history separate from your regular CLI sessions. A temporary loopback bridge combines the instructions into a single system message for Loyal. It exits when the CLI closes.
+The kernel converts activations to symmetric 8-bit integers. AND masks out zero weights, XOR negates contributions from negative weights, and population counts on the eight bit planes produce the integer dot product. Scaling and normalization use floating-point arithmetic.
 
-We verified local file reads with Codex CLI 0.177.3 and Claude Code 2.1.352. Claude Code may display an unrecognized model warning. llama.cpp skips some Codex tools of type `namespace`.
+### Candidate verification
 
-### Optional DFlash2 drafting
-
-Download the draft model, verify its checksum, and copy it into the service’s `experimental/` directory. A running server picks up the file on its next start.
-
-```sh
-hf download z-lab/Qwen3.8-27B-DFlash2-GGUF Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
-  --revision "$(cat experimental/DFlash2-REVISION)" --local-dir experimental
-shasum -a 256 -c experimental/SHA256SUMS
-cp experimental/Qwen3.8-27B-DFlash2-Q4_K_M.gguf "$HOME/.local/share/loyal-6gb/experimental/"
-```
-
-Standard requests reuse a common prompt prefix when possible. Drafting is off by default. To enable it for one request, send `"loyal_draft": true` to `/v1/chat/completions`. The server reprocesses the prompt for that request.
-
-If reasoning uses the entire output allowance, set `"reasoning_budget_tokens": 256` or disable thinking with `"chat_template_kwargs": {"enable_thinking": false}`.
+The engine reuses the packed weights and the Q3_K output cache across single-token decoding and multi-token verification. It fuses parts of recurrent state storage, normalization, the Hadamard transform, and activation quantization. With optional DFlash2 drafting, Loyal verifies the proposed tokens.
 
 ## M1 Max benchmarks
 
 The test Mac had a 32-core GPU and 64 GiB of unified memory. With `--gpu-layers 99`, all 66 layers ran on the GPU. The context window was set to 262,144 tokens. We did not test a full context window.
 
-**General single-request decoding fell short of 50 tokens per second.** The short Python tasks exceeded that rate with drafting enabled.
+**General single-request decoding fell short of 50 tokens per second.** The short Python tasks averaged 56.71 tokens per second with drafting enabled.
 
 | Workload | Decode tokens/s |
 |---|---:|
@@ -122,9 +83,12 @@ For HTTP tests, we sent one request at a time. We divided the total number of to
 ```sh
 GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
   ./llama.cpp/build/bin/llama-bench -m model/loyal-6gb.gguf -ngl 99 -fa on -t 8 -p 0 -n 128 -r 5
-# Comparing both modes on the running service requires the optional draft model.
-python3 validation/live-pair-benchmark.py "run-$(date +%s)" --tokens 256 --tasks code math kr en
 ```
+
+## Related guides
+
+- [macOS deployment with launchd, Tailscale, and optional DFlash2](deployment/README.md)
+- [Codex CLI and Claude Code setup](cli/README.md)
 
 ## Sources and licenses
 
