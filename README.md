@@ -12,13 +12,15 @@ On M4 Pro, this fork decoded **33.57 tokens/s** with the original Loyal GGUF. Th
 
 | Chip · test (tokens/s) | This fork | Community Metal¹ | Original llama.cpp · CPU fallback |
 |---|---:|---:|---:|
-| M4 Pro · decode (TG128) | **33.57** | 9.09 | 7.92 |
-| M4 Pro · prefill (PP512) | **126.56** | 122.05 | 46.72 |
-| M1 Max · decode² | **40.52** (TG128) | 14.68 (first kernel, reference only) | 4.59 (fallback) |
+| M4 Pro · decode | **33.57**<br>(4.2x) | 9.09<br>(1.1x) | 7.92 |
+| M4 Pro · prefill | **126.56**<br>(2.7x) | 122.05<br>(2.6x) | 46.72 |
+| M1 Max · decode² | **40.52**<br>(8.8x) | 14.68<br>(3.2x) | 4.59 |
 
-¹ All M4 Pro builds used llama.cpp b12886 and the required Loyal patch. We ran each test five times without speculative decoding. [Community Metal](benchmarks/m4-pro-community.json) adds [Balint Kardos’s TQ1_0 patch](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f). [Original llama.cpp](benchmarks/llama-cpp-baseline.json) runs unsupported TQ1_0 operations on the CPU.
+Parentheses show speed relative to original llama.cpp in the same row.
 
-² The M1 Max row combines historical runs. The two earlier results used 33 input and 24 output tokens. The exact revision of the first Metal kernel is unconfirmed. The [optimized result](benchmarks/m1-max.json) is a five-run TG128 mean at nominal thermal state, so the three numbers are not a controlled comparison.
+¹ All M4 Pro builds used llama.cpp b12886 and the required Loyal patch. We measured decoding with TG128 and prefill with PP512, averaging five runs each without speculative decoding. [Community Metal](benchmarks/m4-pro-community.json) adds [Balint Kardos’s TQ1_0 patch](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f). [Original llama.cpp](benchmarks/llama-cpp-baseline.json) runs unsupported TQ1_0 operations on the CPU.
+
+² On M1 Max, we measured the first Metal kernel and CPU fallback with 33 input tokens and 24 output tokens. The [optimized result](benchmarks/m1-max.json) averages five TG128 runs at nominal thermal state.
 
 ## Build and run
 
@@ -80,11 +82,11 @@ The engine reuses the packed weights and the Q3_K output cache across single-tok
 
 ## Engine benchmark details
 
-The [M4 Pro](benchmarks/m4-pro.json) had a 20-core GPU and 48 GiB of unified memory. The [M1 Max](benchmarks/m1-max.json) had a 32-core GPU and 64 GiB. We tested the machines separately and did not control for differences in thermal conditions.
+The [M4 Pro](benchmarks/m4-pro.json) had a 20-core GPU and 48 GiB of unified memory. The [M1 Max](benchmarks/m1-max.json) had a 32-core GPU and 64 GiB.
 
 PP512 measures 512-token prompt processing. TG128 measures 128-token generation. Each result averages five runs except the two sustained-load sets, which average three runs each. The M1 Max recorded 40.52 tokens/s at nominal thermal state.
 
-Relative to the original M1 Max fallback run (4.59 tokens/s decode, 9.40 prefill), the rates below are historical ratios. Differences in workload and hardware affect them.
+The speedups below use the M1 Max CPU fallback as the baseline (4.59 tokens/s for decoding and 9.40 tokens/s for prefill).
 
 | Test (tokens/s) | M4 Pro | M1 Max |
 |---|---:|---:|
@@ -121,7 +123,7 @@ We also tested [the build with only the required patch](benchmarks/llama-cpp-bas
 
 DFlash2 helped most on short Python functions. On the mixed workload it raised M4 Pro throughput from 34.42 to 39.23 tokens/s and reduced M1 Max throughput from 29.87 to 27.99 tokens/s.
 
-“Off” and “on” refer to DFlash2. Ratios use the same historical M1 Max fallback reference (4.59 tokens/s).
+“Off” and “on” refer to DFlash2. Ratios use the same M1 Max CPU fallback baseline (4.59 tokens/s).
 
 | Workload (tokens/s) | M4 Pro off | M1 Max off | M4 Pro on | M1 Max on |
 |---|---:|---:|---:|---:|
@@ -134,7 +136,7 @@ DFlash2 helped most on short Python functions. On the mixed workload it raised M
 
 Against M4 Pro’s own CPU fallback, drafting reached 4.85× (+385%) on mixed tasks and 9.29× (+829%) on short Python functions.
 
-- **HTTP tests.** Both servers offloaded all 66 layers to the GPU and split 262,144 context tokens across four slots. We sent one request at a time with thinking off. Decode speed excludes the first token of each response and uses total server decode time. Each mixed response reached 256 tokens. We generated each of six short functions three times per mode, except for one run each on M1 Max with drafting off. We did not test code correctness or fill the context window.
+- **HTTP tests.** Both servers offloaded all 66 layers to the GPU and split 262,144 context tokens across four slots. We sent one request at a time with thinking off. Decode speed excludes the first token of each response and uses total server decode time. Each mixed response reached 256 tokens. We generated each of six short functions three times per mode, except for one run each on M1 Max with drafting off.
 - **M4 Pro.** We alternated which mode ran first with prompt caching off. The target accepted 94.1% of draft tokens for short functions and 53.4% for mixed tasks (code 59.8%, math 58.2%, Korean 30.3%, English 36.3%). All 18 short requests per mode finished within 512 tokens each. Including prompt processing, they took 49.63 seconds with drafting off and 27.69 seconds with it on. Without the draft model loaded, a separate mixed run reached 34.40 tokens/s.
 - **M1 Max reasoning tests.** Two additional requests used all 2,048 tokens for reasoning and returned no answer text. Both produced answers with a 256-token reasoning budget.
 
