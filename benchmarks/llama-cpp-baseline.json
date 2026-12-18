@@ -1,0 +1,248 @@
+{
+  "source_commit": "79fe4ff8c7712c17d145f7718655a83f36da40fc",
+  "source": "llama.cpp b12886 (1f1e6cb) with the Loyal explicit-post patch, before the local TQ1_0 Metal kernels",
+  "m1_max": {
+    "source": "Historical measurements supplied by the repository owner",
+    "memory_gib": 64,
+    "cpu_threads": 8,
+    "context": 262144,
+    "prompt_tokens": 33,
+    "output_tokens": 24,
+    "requests_per_mode": 1,
+    "decode_excludes_first_token": true,
+    "runs": [
+      {
+        "mode": "cpu",
+        "prefill_tps": 9.19,
+        "decode_tps": 7.53,
+        "ms_per_token": 132.73,
+        "elapsed_seconds": 6.64
+      },
+      {
+        "mode": "metal_cpu_fallback",
+        "prefill_tps": 9.4,
+        "decode_tps": 4.59,
+        "ms_per_token": 217.95,
+        "elapsed_seconds": 8.52
+      },
+      {
+        "mode": "first_tq1_0_metal_kernel",
+        "prefill_tps": 55.83,
+        "decode_tps": 14.68,
+        "ms_per_token": 68.1,
+        "elapsed_seconds": 2.16,
+        "note": "First optimized kernel, not part of the baseline build."
+      }
+    ]
+  },
+  "m4_pro": {
+    "memory_gib": 48,
+    "source": "Built from git archive 79fe4ff without .git metadata",
+    "llama_bench": [
+      {
+        "build_commit": "unknown",
+        "build_number": 12886,
+        "cpu_info": "Accelerate, Apple M4 Pro",
+        "gpu_info": "Apple M4 Pro",
+        "backends": "MTL,BLAS",
+        "model_filename": "model/loyal-6gb.gguf",
+        "model_type": "qwen35 27B TQ1_0 - 1.69 bpw ternary",
+        "model_size": 6152718336,
+        "model_n_params": 26895998464,
+        "n_batch": 2048,
+        "n_ubatch": 512,
+        "n_threads": 8,
+        "cpu_mask": "0x0",
+        "cpu_strict": false,
+        "poll": 50,
+        "type_k": "f16",
+        "type_v": "f16",
+        "n_gpu_layers": 99,
+        "n_cpu_moe": 0,
+        "split_mode": "layer",
+        "main_gpu": 0,
+        "no_kv_offload": false,
+        "flash_attn": 1,
+        "devices": "auto",
+        "tensor_split": "0.00",
+        "tensor_buft_overrides": "none",
+        "load_mode": "auto",
+        "lazy_mode": "auto",
+        "embeddings": false,
+        "no_op_offload": 0,
+        "no_host": false,
+        "repack": true,
+        "fit_target": 0,
+        "fit_min_ctx": 0,
+        "n_prompt": 512,
+        "n_gen": 0,
+        "n_depth": 0,
+        "test_time": "2026-12-18T04:32:49Z",
+        "avg_ns": 10959629416,
+        "stddev_ns": 157211502,
+        "avg_ts": 46.724549,
+        "stddev_ts": 0.665829,
+        "samples_ns": [
+          11179454667,
+          11069748209,
+          10816972666,
+          10882160375,
+          10849811167
+        ],
+        "samples_ts": [
+          45.7983,
+          46.2522,
+          47.333,
+          47.0495,
+          47.1898
+        ]
+      },
+      {
+        "build_commit": "unknown",
+        "build_number": 12886,
+        "cpu_info": "Accelerate, Apple M4 Pro",
+        "gpu_info": "Apple M4 Pro",
+        "backends": "MTL,BLAS",
+        "model_filename": "model/loyal-6gb.gguf",
+        "model_type": "qwen35 27B TQ1_0 - 1.69 bpw ternary",
+        "model_size": 6152718336,
+        "model_n_params": 26895998464,
+        "n_batch": 2048,
+        "n_ubatch": 512,
+        "n_threads": 8,
+        "cpu_mask": "0x0",
+        "cpu_strict": false,
+        "poll": 50,
+        "type_k": "f16",
+        "type_v": "f16",
+        "n_gpu_layers": 99,
+        "n_cpu_moe": 0,
+        "split_mode": "layer",
+        "main_gpu": 0,
+        "no_kv_offload": false,
+        "flash_attn": 1,
+        "devices": "auto",
+        "tensor_split": "0.00",
+        "tensor_buft_overrides": "none",
+        "load_mode": "auto",
+        "lazy_mode": "auto",
+        "embeddings": false,
+        "no_op_offload": 0,
+        "no_host": false,
+        "repack": true,
+        "fit_target": 0,
+        "fit_min_ctx": 0,
+        "n_prompt": 0,
+        "n_gen": 128,
+        "n_depth": 0,
+        "test_time": "2026-12-18T04:33:55Z",
+        "avg_ns": 16165497767,
+        "stddev_ns": 73695208,
+        "avg_ts": 7.91823,
+        "stddev_ts": 0.036033,
+        "samples_ns": [
+          16190625417,
+          16273588500,
+          16099632834,
+          16094387792,
+          16169254292
+        ],
+        "samples_ts": [
+          7.90581,
+          7.86551,
+          7.95049,
+          7.95308,
+          7.91626
+        ]
+      }
+    ],
+    "http": {
+      "context": 262144,
+      "slots": 4,
+      "seed": 1234,
+      "thinking": false,
+      "cache_prompt": false,
+      "sampling": {
+        "temperature": 1,
+        "top_p": 0.95,
+        "top_k": 20,
+        "min_p": 0,
+        "presence_penalty": 1.5
+      },
+      "tasks": "validation/compare-draft.py",
+      "measurement": "One request per prompt, 256-token cap for mixed tasks and 512 for short functions. Exclude the first token from each decode rate.",
+      "requests": [
+        {
+          "name": "code",
+          "tokens": 256,
+          "prompt_tokens": 43,
+          "decode_ms": 34718.086,
+          "finish": "length"
+        },
+        {
+          "name": "math",
+          "tokens": 256,
+          "prompt_tokens": 42,
+          "decode_ms": 29923.773,
+          "finish": "length"
+        },
+        {
+          "name": "kr",
+          "tokens": 256,
+          "prompt_tokens": 55,
+          "decode_ms": 29857.298,
+          "finish": "length"
+        },
+        {
+          "name": "en",
+          "tokens": 256,
+          "prompt_tokens": 39,
+          "decode_ms": 31712.31,
+          "finish": "length"
+        },
+        {
+          "name": "short_code",
+          "tokens": 70,
+          "prompt_tokens": 51,
+          "decode_ms": 8184.461,
+          "finish": "stop"
+        },
+        {
+          "name": "short_merge",
+          "tokens": 101,
+          "prompt_tokens": 54,
+          "decode_ms": 11667.918,
+          "finish": "stop"
+        },
+        {
+          "name": "short_search",
+          "tokens": 94,
+          "prompt_tokens": 44,
+          "decode_ms": 10817.376,
+          "finish": "stop"
+        },
+        {
+          "name": "kr_unique",
+          "tokens": 54,
+          "prompt_tokens": 63,
+          "decode_ms": 6219.039,
+          "finish": "stop"
+        },
+        {
+          "name": "kr_clock",
+          "tokens": 71,
+          "prompt_tokens": 72,
+          "decode_ms": 8053.988,
+          "finish": "stop"
+        },
+        {
+          "name": "kr_max",
+          "tokens": 49,
+          "prompt_tokens": 70,
+          "decode_ms": 5558.734,
+          "finish": "stop"
+        }
+      ]
+    }
+  }
+}

@@ -66,21 +66,45 @@ The engine reuses the packed weights and the Q3_K output cache across single-tok
 
 ## M4 Pro vs. M1 Max
 
-With DFlash2 enabled, short Python functions averaged **79.69 tokens/s on M4 Pro** and **56.71 tokens/s on M1 Max**. On the four mixed prompts, drafting improved throughput on M4 Pro and reduced it on M1 Max.
+With DFlash2, short Python functions reached **79.69 tokens/s on M4 Pro (17.36×, +1,636%)** and **56.71 tokens/s on M1 Max (12.36×, +1,136%)** relative to the original M1 Max Metal run. Against the faster CPU-only run, those rates were **10.58×** and **7.53×**, respectively.
+
+Each cell shows tokens/s, then the multiple and percentage change from [M1 Max llama.cpp with Metal and CPU fallback](benchmarks/llama-cpp-baseline.json). The reference is **4.59 tokens/s for decoding** and **9.40 tokens/s for prefill** (PP512). The reference used a 33-token prompt and a 24-token reply. The workloads, lengths and, for M4 Pro, hardware differ, so these ratios include more than the effect of the code changes.
 
 “Off” and “on” refer to DFlash2. A dash means no measurement is available.
 
 | Workload (tokens/s) | M4 Pro off | M1 Max off | M4 Pro on | M1 Max on |
 |---|---:|---:|---:|---:|
-| **Short Python functions** | **33.39** | **28.34** | **79.69** | **56.71** |
-| **Mixed workload (next four rows)** | **34.42** | **29.87** | **39.23** | **27.99** |
-| Python code and explanation | 34.89 | 42.00 | 49.84 | 27.72 |
-| Math | 34.57 | 26.54 | 50.80 | 37.16 |
-| Korean explanation | 34.76 | 27.75 | 32.48 | 24.90 |
-| English explanation | 33.50 | 27.49 | 31.83 | 25.15 |
-| llama-bench PP512 | 126.56 | — | — | — |
-| llama-bench TG128 | 33.57 | 40.52 | — | — |
-| TG128 after sustained load | — | 27.00 / 24.69 | — | — |
+| **Short Python functions** | **33.39**<br>7.27× (+627%) | **28.34**<br>6.17× (+517%) | **79.69**<br>17.36× (+1,636%) | **56.71**<br>12.36× (+1,136%) |
+| **Mixed workload (next four rows)** | **34.42**<br>7.50× (+650%) | **29.87**<br>6.51× (+551%) | **39.23**<br>8.55× (+755%) | **27.99**<br>6.10× (+510%) |
+| Python code and explanation | 34.89<br>7.60× (+660%) | 42.00<br>9.15× (+815%) | 49.84<br>10.86× (+986%) | 27.72<br>6.04× (+504%) |
+| Math | 34.57<br>7.53× (+653%) | 26.54<br>5.78× (+478%) | 50.80<br>11.07× (+1,007%) | 37.16<br>8.10× (+710%) |
+| Korean explanation | 34.76<br>7.57× (+657%) | 27.75<br>6.05× (+505%) | 32.48<br>7.08× (+608%) | 24.90<br>5.42× (+442%) |
+| English explanation | 33.50<br>7.30× (+630%) | 27.49<br>5.99× (+499%) | 31.83<br>6.93× (+593%) | 25.15<br>5.48× (+448%) |
+| llama-bench PP512 | 126.56<br>13.46× (+1,246%) | — | — | — |
+| llama-bench TG128 | 33.57<br>7.31× (+631%) | 40.52<br>8.83× (+783%) | — | — |
+| TG128 after sustained load 1 | — | 27.00<br>5.88× (+488%) | — | — |
+| TG128 after sustained load 2 | — | 24.69<br>5.38× (+438%) | — | — |
+
+### M1 Max reference measurements
+
+The original tests used llama.cpp b12886 (`1f1e6cb`) with the [required Loyal patch](model/runtime/llama-cpp-explicit-post.patch), 8 CPU threads and a 262,144-token context. Each mode ran one request. Decode speed excludes the first token. The first TQ1_0 Metal kernel raised decoding to **3.20× (+220%)** the Metal fallback rate.
+
+| M1 Max execution mode | Prefill (tokens/s) | Decode (tokens/s) | ms/token | Total time |
+|---|---:|---:|---:|---:|
+| Naive CPU | 9.19 | 7.53 | 132.73 | 6.64 s |
+| **Naive Metal (CPU fallback)** | **9.40** | **4.59** | 217.95 | 8.52 s |
+| First TQ1_0 Metal kernel | 55.83 | 14.68 | 68.10 | 2.16 s |
+
+### Same-device check on M4 Pro
+
+We also tested [the build with only the required patch](benchmarks/llama-cpp-baseline.json) on M4 Pro. These ratios use the M4 Pro baseline for each workload. The baseline ran each HTTP prompt once. Rates are in tokens/s, with DFlash2 off unless specified.
+
+- **PP512** 46.72 → 126.56 (2.71×, +171%)
+- **TG128** 7.92 → 33.57 (4.24×, +324%)
+- **Mixed HTTP** 8.08 → 34.42 (4.26×, +326%) · DFlash2 on 39.23 (4.85×, +385%)
+- **Short Python functions** 8.57 → 33.39 (3.89×, +289%) · DFlash2 on 79.69 (9.29×, +829%)
+
+### Benchmark conditions
 
 The [M4 Pro](benchmarks/m4-pro.json) had a 20-core GPU and 48 GiB of unified memory. The [M1 Max](benchmarks/m1-max.json) had a 32-core GPU and 64 GiB. We tested the machines separately and did not control for differences in thermal conditions.
 
