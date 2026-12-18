@@ -1,19 +1,22 @@
 # Loyal 6GB on Apple Silicon
 
-[LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f)를 Mac에서 실행하기 위한 llama.cpp 포크입니다. Apple M1 Max에서 검증한 Metal 커널과 서버, launchd 예제, Codex 및 Claude Code용 로컬 연결 도구가 들어 있습니다.
+**English** · [한국어](README.ko.md)
 
-- [기준 소스와 최적화 코드 비교](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04)
-- [Metal 커널](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [서버](llama.cpp/tools/server) · [실행 설정](deployment/com.local.loyal-6gb.plist.in) · [측정 기록](benchmarks/m1-max.json)
+Run [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f) locally on a Mac. This llama.cpp fork includes Metal kernels for ternary weights, an inference server, a per-user launchd service, and local connections for Codex CLI and Claude Code. We tested it on an Apple M1 Max.
 
-## 구현
+[Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [LaunchAgent template](deployment/com.local.loyal-6gb.plist.in) · [Benchmark data](benchmarks/m1-max.json)
 
-Metal은 같은 입력 열의 삼진 가중치 다섯 개를 1바이트에 압축하고 256개 열마다 반정밀도 배율 다섯 개를 보존합니다. 단일 토큰 경로에서는 활성값을 대칭 8비트 정수로 변환합니다. 가중치 0은 AND로 제외하고 -1은 XOR로 부호를 바꾼 뒤 비트별 1의 개수를 세어 내적을 계산합니다. 배율 적용과 정규화에는 부동소수점 연산을 사용합니다. 원본 GGUF는 바꾸지 않습니다.
+## How it works
 
-여러 후보를 검증할 때 같은 배열을 재사용합니다. 순환층의 상태 저장, 정규화, 아다마르 변환과 입력 양자화 일부를 합쳤습니다. 출력층은 한 토큰을 계산할 때와 여러 위치를 검증할 때 같은 Q3_K 캐시를 사용합니다. 선택적 DFlash2 초안은 대상 모델이 검증합니다.
+For each input column, Metal packs five ternary weights from adjacent output rows into one byte. It keeps the five original FP16 scale factors for each group of 256 columns. The GGUF file stays unchanged.
 
-## 빌드
+During single-token decoding, the kernel converts activations to symmetric 8-bit integers. It masks out zero weights with AND, flips the sign for negative weights with XOR, and counts set bits in each bit plane to compute dot products. Scaling and normalization use floating-point arithmetic.
 
-macOS에서 Apple Silicon, Xcode Command Line Tools, CMake, Python 3를 사용합니다. 모델을 받으려면 Hugging Face CLI가 필요합니다. 아래 명령은 저장소 최상위에서 실행합니다.
+The same packed weights serve both single-token decoding and verification of multiple candidates. The Metal kernels fuse parts of recurrent state storage, normalization, the Hadamard transform, and activation quantization. Both paths share one Q3_K output cache. When DFlash2 is enabled, Loyal verifies the tokens proposed by the draft model.
+
+## Build and test
+
+You need an Apple Silicon Mac, Xcode Command Line Tools, CMake, and Python 3. Install the Hugging Face CLI (`hf`) to download the model. Run the commands below from the repository root.
 
 ```sh
 ./build.sh
@@ -24,9 +27,9 @@ python3 validation/check-draft-start.py
 python3 validation/check-cli.py
 ```
 
-빌드 스크립트가 [고정한 웹 UI 파일](vendor/SHA256SUMS)의 해시를 확인하고 Release 모드에서 Metal, Accelerate, 네이티브 CPU 최적화를 사용합니다. 서버와 벤치마크 도구는 `llama.cpp/build/bin/`에 생성됩니다. 샘플러 검사와 CPU 및 Metal의 TQ1_0 검사도 실행합니다.
+The build script checks the [web UI archive checksum](vendor/SHA256SUMS), then builds in Release mode with Metal, Accelerate, and native CPU optimizations. It runs the sampler tests and the TQ1_0 tests on both CPU and Metal. The server and benchmark binaries are in `llama.cpp/build/bin/`.
 
-### 모델과 로컬 실행
+### Download the model and run locally
 
 ```sh
 hf download LoyalAI/loyal-6gb loyal-6gb.gguf --revision "$(cat model/REVISION)" --local-dir model
@@ -40,11 +43,13 @@ GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
   --ubatch-size 256 --host 127.0.0.1 --port 18080
 ```
 
-위 명령은 로컬 전용입니다. 이미 서비스가 동작 중이면 같은 포트에 두 번째 서버를 실행하지 마세요. 6.16GB는 원본 모델 파일 크기입니다. 실사용 메모리에는 변환한 가중치, KV 캐시와 순환 상태, 임시 버퍼도 포함됩니다.
+This command listens on IPv4 loopback only. If the service is already running on port 18080, skip the manual server launch. The 6.16 GB figure is the size of the model file. At runtime, allow additional memory for packed weights, the KV cache, recurrent state, and temporary buffers.
 
-## launchd와 로컬 CLI
+## Run at login with launchd
 
-아래는 새 Mac의 로그인 사용자용 설치 예시입니다. 기존 설치 디렉터리나 plist가 있으면 먼저 따로 보존하세요. `prepare.py`는 지정한 디렉터리가 이미 존재하면 중단합니다. 등록된 서비스는 로그인 중에 유지되며 잠자기 중에는 응답하지 않습니다.
+The following example installs a LaunchAgent on a fresh Mac with Tailscale. It uses port 18080 if available and falls back to 28080. Back up any existing installation or plist first. The script stops if the plist exists, and `prepare.py` refuses to overwrite an existing directory.
+
+The service runs while you are logged in and the Mac is awake.
 
 ```sh
 (
@@ -67,19 +72,25 @@ launchctl bootstrap "gui/$(id -u)" "$plist"
 )
 ```
 
-Mac 앱 버전의 Tailscale에서는 `tailscale` 대신 `/Applications/Tailscale.app/Contents/MacOS/Tailscale`을 사용할 수 있습니다. 서버가 준비된 뒤 `~/.local/share/loyal-6gb/status.sh`로 상태를 확인하세요. 수신 주소는 IPv4 및 IPv6 루프백과 지정한 Tailscale IPv4입니다. 별도 API 키는 설정하지 않으므로 해당 포트에 접근할 수 있는 기기를 Tailscale 정책에서 관리하세요.
+If you installed the Tailscale Mac app, you can replace `tailscale` with `/Applications/Tailscale.app/Contents/MacOS/Tailscale`. Once the server is ready, run `~/.local/share/loyal-6gb/status.sh` to check it.
 
-[셸 별칭](cli/aliases.zsh)을 쓰려면 아래 한 줄을 `~/.zshrc`에 추가하고 새 셸을 열면 됩니다. 이름이 중복되면 기존 별칭을 먼저 보존하세요.
+The server listens on IPv4 and IPv6 loopback and the specified Tailscale IPv4 address. **The server has no API key configured.** Use Tailscale access controls to restrict which devices can reach the port.
+
+### Connect Codex CLI and Claude Code
+
+Install the CLI you want to use. To load the [shell aliases](cli/aliases.zsh), add this line to `~/.zshrc` and open a new shell. If you already use either alias, save its current definition first.
 
 ```sh
 source "$HOME/.local/share/loyal-6gb/cli/aliases.zsh"
 ```
 
-`codexl`과 `claudel`은 각 CLI가 설치되어 있어야 합니다. 두 명령은 로컬 설정과 기록을 별도 디렉터리에 두고, 실행 중에만 루프백 도우미로 여러 지시문을 한 시스템 메시지로 합칩니다. Codex CLI 0.177.3과 Claude Code 2.1.352에서 로컬 파일 읽기를 확인했습니다. Claude Code에 모델 이름 경고가 표시될 수 있고, llama.cpp는 일부 Codex `namespace` 도구를 처리하지 않습니다.
+Run `codexl` for Codex CLI or `claudel` for Claude Code. Each alias keeps its settings and history separate from your regular CLI sessions. A temporary loopback bridge combines the instructions into a single system message for Loyal. It exits when the CLI closes.
 
-### 선택 사항
+We verified local file reads with Codex CLI 0.177.3 and Claude Code 2.1.352. Claude Code may display an unrecognized model warning. llama.cpp skips some Codex tools of type `namespace`.
 
-DFlash2를 쓰려면 아래 파일을 받고 검증한 뒤 서비스 설치 디렉터리의 `experimental/`에 복사하세요. 이미 실행 중인 서버는 다음 시작부터 파일을 인식합니다. 설치본의 시작 스크립트가 요청별 초안 기능을 활성화합니다.
+### Optional DFlash2 drafting
+
+Download the draft model, verify its checksum, and copy it into the service’s `experimental/` directory. A running server picks up the file on its next start.
 
 ```sh
 hf download z-lab/Qwen3.8-27B-DFlash2-GGUF Qwen3.8-27B-DFlash2-Q4_K_M.gguf \
@@ -88,32 +99,36 @@ shasum -a 256 -c experimental/SHA256SUMS
 cp experimental/Qwen3.8-27B-DFlash2-Q4_K_M.gguf "$HOME/.local/share/loyal-6gb/experimental/"
 ```
 
-일반 요청은 가능한 경우 공통 프롬프트를 재사용합니다. 초안 모델은 기본적으로 사용하지 않습니다. `/v1/chat/completions`에 `"loyal_draft": true`를 전달하면 해당 요청의 프롬프트를 다시 처리합니다. 추론이 출력 한도를 모두 쓰면 요청에 `"reasoning_budget_tokens": 256`을 추가하거나 `"chat_template_kwargs": {"enable_thinking": false}`로 추론을 끌 수 있습니다.
+Standard requests reuse a common prompt prefix when possible. Drafting is off by default. To enable it for one request, send `"loyal_draft": true` to `/v1/chat/completions`. The server reprocesses the prompt for that request.
 
-## M1 Max 측정 결과
+If reasoning uses the entire output allowance, set `"reasoning_budget_tokens": 256` or disable thinking with `"chat_template_kwargs": {"enable_thinking": false}`.
 
-32코어 GPU와 64GiB 통합 메모리에서 99개 레이어를 요청해 66개 모두 GPU에 배치했습니다. 컨텍스트는 262,144로 설정했으며 전체 길이를 채우는 시험은 하지 않았습니다. **일반 단일 요청에서 50토큰/초는 달성하지 못했습니다.**
+## M1 Max benchmarks
 
-| 조건 | 디코드 토큰/초 |
+The test Mac had a 32-core GPU and 64 GiB of unified memory. With `--gpu-layers 99`, all 66 layers ran on the GPU. The context window was set to 262,144 tokens. We did not test a full context window.
+
+**General single-request decoding fell short of 50 tokens per second.** The short Python tasks exceeded that rate with drafting enabled.
+
+| Workload | Decode tokens/s |
 |---|---:|
-| 일반 혼합 4개 과제, 각 256토큰 | 29.87 |
-| 같은 혼합 과제, 초안 사용 | 27.99 |
-| 짧은 Python 함수 6개를 세 번 생성, 초안 사용 | 56.71 |
-| 초안 없는 llama-bench, 열 상태 정상에서 128토큰씩 5회 평균 | 40.52 |
-| 연속 부하 직후 llama-bench, 각 3회 평균 | 27.00 / 24.69 |
+| 4 mixed tasks, 256 tokens each | 29.87 |
+| Same mixed tasks with drafting | 27.99 |
+| 6 short Python functions, each generated three times with drafting | 56.71 |
+| llama-bench without drafting at nominal thermal state, 128 tokens per run, mean of 5 runs | 40.52 |
+| llama-bench after sustained load, mean of 3 runs per set | 27.00 / 24.69 |
 
-HTTP 수치는 순차 요청에서 첫 토큰을 제외한 총 토큰 수를 서버 디코드 시간 합계로 나눈 값입니다. 추론을 켠 두 요청은 모두 2,048토큰을 추론에 쓰고 본문 없이 끝났습니다. 추론 예산 256으로 다시 요청했을 때는 두 응답 모두 본문이 나왔습니다. 속도와 답변 품질은 별도로 확인해야 합니다.
+For HTTP tests, we sent one request at a time. We divided the total number of tokens after the first token of each response by the total server decode time. In two tests with thinking enabled, the model spent the entire 2,048-token allowance on reasoning and returned no answer text. Both requests produced answers when repeated with a 256-token reasoning budget. Evaluate answer quality separately from speed.
 
 ```sh
 GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
   ./llama.cpp/build/bin/llama-bench -m model/loyal-6gb.gguf -ngl 99 -fa on -t 8 -p 0 -n 128 -r 5
-# 등록된 서버에서 두 모드를 비교하려면 보조 모델이 필요합니다.
+# Comparing both modes on the running service requires the optional draft model.
 python3 validation/live-pair-benchmark.py "run-$(date +%s)" --tokens 256 --tasks code math kr en
 ```
 
-## 출처
+## Sources and licenses
 
-- [ggml-org/llama.cpp b12886](https://github.com/ggml-org/llama.cpp/tree/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c)의 [MIT 라이선스](llama.cpp/LICENSE)를 유지한 소스 스냅샷입니다. 업스트림 CI 워크플로와 GGUF 어휘 테스트 파일은 제외했습니다. 이 저장소에서 빌드하면 포크의 Git 해시가 표시됩니다.
-- 모델 제작사의 [명시적 변환 패치](model/runtime/llama-cpp-explicit-post.patch)는 이미 코드에 반영되어 있습니다. [모델 라이선스](model/LICENSE)와 리비전 및 해시를 보관합니다.
-- Metal 작업은 Balint Kardos의 [PR 34953](https://github.com/ggml-org/llama.cpp/pull/34953)과 [dc9a926](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f)을 바탕으로 로컬 최적화와 검사를 추가했습니다.
-- 웹 UI는 [ggml-org/llama-ui](https://huggingface.co/buckets/ggml-org/llama-ui)의 검증된 정적 배포 파일입니다. 선택적 초안 모델은 [z-lab/Qwen3.8-27B-DFlash2-GGUF](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/tree/2d9571f8ce46e151f61c6499c99dee6079e1d610)에서 받습니다.
+- The source snapshot comes from [ggml-org/llama.cpp b12886](https://github.com/ggml-org/llama.cpp/tree/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c) and retains its [MIT license](llama.cpp/LICENSE). It excludes upstream CI workflows and GGUF vocabulary fixtures. Builds from this repository display the fork’s Git commit hash.
+- The source already includes the model publisher’s [explicit post-transform patch](model/runtime/llama-cpp-explicit-post.patch). The repository also includes the [model license](model/LICENSE), pinned revision, and checksum.
+- The Metal implementation builds on Balint Kardos’s [PR 34953](https://github.com/ggml-org/llama.cpp/pull/34953) and [commit dc9a926](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f), with additional local optimizations and tests.
+- The verified static web UI bundle comes from [ggml-org/llama-ui](https://huggingface.co/buckets/ggml-org/llama-ui). The optional draft model comes from [z-lab/Qwen3.8-27B-DFlash2-GGUF](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/tree/2d9571f8ce46e151f61c6499c99dee6079e1d610).
