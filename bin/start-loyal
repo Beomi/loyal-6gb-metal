@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+# Keep the host pair first so the remaining inference options can pass through unchanged.
+[ "$2" = "--host" ]
+binary=$1
+hosts=$3
+local_hosts=${hosts%,*}
+tail_ip=${hosts##*,}
+[ "$local_hosts" = "127.0.0.1,::1" ]
+
+# DFlash2 is opt-in per API request. Keep plain inference available if the
+# optional model is missing or an interrupted download has the wrong length.
+if [ "${LLAMA_DFLASH_ON_REQUEST:-0}" = 1 ]; then
+    draft=${LOYAL_DRAFT_MODEL:-}
+    if [ -f "$draft" ] && [ -r "$draft" ] && [ "$(/usr/bin/stat -f %z "$draft")" = 1143006816 ]; then
+        set -- "$@" --spec-type draft-dflash2 --spec-draft-model "$draft" \
+            --spec-draft-n-max 7 --spec-draft-p-min 0.5 --spec-draft-sampling probabilistic
+    else
+        echo "Optional DFlash2 model unavailable. Serving the target alone." >&2
+        unset LLAMA_DFLASH_ON_REQUEST LLAMA_DFLASH_ADAPTIVE GGML_METAL_TQ1_VERIFY
+    fi
+fi
+
+tunnel_ready() {
+    /sbin/ifconfig -a inet | /usr/bin/awk -v ip="$tail_ip" '
+        /^[^[:space:]]/ { tunnel = ($1 ~ /^utun[0-9]+:$/ && $0 ~ /<UP,/) }
+        tunnel && $1 == "inet" && $2 == ip { found = 1 }
+        END { exit !found }
+    '
+}
+
+if tunnel_ready; then
+    exec "$@"
+fi
+
+# Tailscale can start after login. Keep localhost up and let launchd rebind once the tunnel appears.
+shift 3
+echo "Tailscale $tail_ip is unavailable. Serving loopback until the tunnel is ready." >&2
+"$binary" --host "$local_hosts" "$@" &
+child=$!
+stop_local() {
+    kill -TERM "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+}
+trap 'stop_local; exit 0' HUP INT TERM
+while kill -0 "$child" 2>/dev/null; do
+    /bin/sleep 10
+    if tunnel_ready; then
+        echo "Tailscale $tail_ip is ready. Restarting with both listeners." >&2
+        stop_local
+        exit 0
+    fi
+done
+wait "$child"

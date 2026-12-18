@@ -1,0 +1,17 @@
+# Used only when codexl sets CODEX_HOME.
+model = "loyal"
+model_provider = "loyal_local"
+model_catalog_json = @CATALOG_JSON@
+model_context_window = 262144
+model_auto_compact_token_limit = 220000
+model_reasoning_effort = "low"
+web_search = "disabled"
+check_for_update_on_startup = false
+
+[model_providers.loyal_local]
+name = "Loyal on this Mac"
+env_key = "LOYAL_CLI_TOKEN"
+base_url = "http://127.0.0.1:@PORT@/v1"
+wire_api = "responses"
+requires_openai_auth = false
+stream_idle_timeout_ms = 600000

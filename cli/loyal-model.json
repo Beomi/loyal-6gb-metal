@@ -1,0 +1,22 @@
+{"models":[{
+  "slug":"loyal",
+  "display_name":"Loyal 6GB (local)",
+  "description":"LoyalAI/loyal-6gb on this Mac",
+  "default_reasoning_level":"low",
+  "supported_reasoning_levels":[{"effort":"low","description":"Brief reasoning"},{"effort":"medium","description":"Moderate reasoning"},{"effort":"xhigh","description":"Extended reasoning"}],
+  "context_window":262144,
+  "max_context_window":262144,
+  "effective_context_window_percent":95,
+  "shell_type":"unified_exec",
+  "input_modalities":["text"],
+  "visibility":"list",
+  "supported_in_api":true,
+  "priority":1,
+  "base_instructions":"You are Loyal, a coding assistant running locally in the Codex CLI. Help the user with their request in the current workspace. Use the available tools when needed and report what you verified.",
+  "default_reasoning_summary":"none",
+  "support_verbosity":false,
+  "supports_parallel_tool_calls":true,
+  "supports_search_tool":false,
+  "truncation_policy":{"mode":"tokens","limit":10000},
+  "experimental_supported_tools":[]
+}]}

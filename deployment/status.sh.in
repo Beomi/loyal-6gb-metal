@@ -1,0 +1,13 @@
+#!/bin/sh
+# Read-only service and endpoint check.
+set -eu
+label=com.local.loyal-6gb
+job="gui/$(id -u)/$label"
+plist="$HOME/Library/LaunchAgents/$label.plist"
+/usr/bin/plutil -lint "$plist"
+/bin/launchctl print "$job" | /usr/bin/grep -E '^[[:space:]]*(pid|runs|state|last exit code|properties) = '
+/usr/sbin/lsof -nP -w -iTCP:@PORT@ -sTCP:LISTEN
+for addr in localhost 127.0.0.1 '[::1]' @TAIL_IP@; do
+    /usr/bin/curl --noproxy '*' -fsS --connect-timeout 3 --max-time 8 "http://$addr:@PORT@/health" -w "  $addr  HTTP %{http_code}\n"
+done
+/usr/bin/curl --noproxy '*' -fsS --max-time 8 http://127.0.0.1:@PORT@/v1/models | /usr/bin/python3 -c 'import sys,json; data=json.load(sys.stdin)["data"][0]; print(data["id"],data["meta"]["ftype"],data["meta"]["n_ctx"],"tokens")'

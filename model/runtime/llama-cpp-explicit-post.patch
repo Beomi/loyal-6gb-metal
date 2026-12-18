@@ -1,0 +1,352 @@
+diff --git a/conversion/base.py b/conversion/base.py
+index 89e7c32bf..4d8c23e2d 100644
+--- a/conversion/base.py
++++ b/conversion/base.py
+@@ -1039,11 +1039,11 @@ class ModelBase:
+         if transform.get("name") != "normalized-signed-sylvester-walsh-hadamard":
+             raise ValueError(f"Unsupported Hadamard transform: {transform.get('name')!r}")
+         sign_mode = transform.get("sign_mode")
+-        if sign_mode not in ("identity", "explicit"):
++        if sign_mode not in ("identity", "explicit", "explicit-post"):
+             raise ValueError(f"Unsupported Hadamard sign mode: {sign_mode!r}")
+         sign_widths: list[int] = []
+         sign_values: list[int] = []
+-        if sign_mode == "explicit":
++        if sign_mode in ("explicit", "explicit-post"):
+             signs = manifest.get("signs")
+             if not isinstance(signs, dict) or not signs:
+                 raise ValueError("explicit sign mode requires a signs table")
+@@ -1156,7 +1156,7 @@ class ModelBase:
+         self.gguf_writer.add_prism_hadamard_axis("input-last-dimension")
+         self.gguf_writer.add_prism_hadamard_sign_mode(sign_mode)
+         self.gguf_writer.add_prism_hadamard_weight_names(weight_names)
+-        if sign_mode == "explicit":
++        if sign_mode in ("explicit", "explicit-post"):
+             self.gguf_writer.add_prism_hadamard_sign_widths(sign_widths)
+             self.gguf_writer.add_prism_hadamard_sign_values(sign_values)
+         if inverse_weight_names:
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index 601c63232..8f81bbd3b 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -275,6 +275,164 @@ static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half *
+     }
+ }
+ 
++
++// ---- TQ1_0 (ternary) ------------------------------------------------------------------------------------------------
++// Element r of a block (dequantize_row_tq1_0 order): r < 160 -> qs[r % 32], trit r / 32; r < 240 -> qs[32 + (r-160) % 16],
++// trit (r-160) / 16; else qh[(r-240) % 4], trit (r-240) / 4. Trit n of a byte b: q = (uint8_t)(b * 3^n), ((q*3) >> 8) - 1.
++static __device__ __forceinline__ int tq1_0_trit(const uint8_t b, const int n) {
++    const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
++    const uint8_t q = (uint8_t) (b * pow3[n]);
++    return (int) (((uint16_t) q * 3) >> 8) - 1;
++}
++
++static __device__ __forceinline__ int tq1_0_trit_m(const uint8_t b, const uint8_t mul) {
++    const uint8_t q = (uint8_t) (b * mul);
++    return (int) (((uint16_t) q * 3) >> 8) - 1;
++}
++
++static __device__ __forceinline__ int tq1_0_get(const block_tq1_0 * x, const int r) {
++    if (r < 160) {
++        return tq1_0_trit(x->qs[r % 32], r / 32);
++    }
++    if (r < 240) {
++        const int s = r - 160;
++        return tq1_0_trit(x->qs[32 + s % 16], s / 16);
++    }
++    const int s = r - 240;
++    return tq1_0_trit(x->qh[s % 4], s / 4);
++}
++
++template<typename dst_t>
++static __global__ void dequantize_block_tq1_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
++    const int64_t i = blockIdx.x;
++    const block_tq1_0 * x = (const block_tq1_0 *) vx + i;
++    const int r = threadIdx.x;
++    const float d = __half2float(x->d);
++    yy[i*QK_K + r] = ggml_cuda_cast<dst_t>(d * (float) tq1_0_get(x, r));
++}
++
++template<typename dst_t>
++static void dequantize_row_tq1_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
++    const int64_t nb = k / QK_K;
++    dequantize_block_tq1_0<<<nb, QK_K, 0, stream>>>(vx, y);
++}
++
++// Mat-vec for token generation. Each warp computes RPW rows and loads the activations once for all of them. Every lane
++// handles 8 of a block's 256 elements, so no lane idles: elements n*32 + lane (n < 5, from qs[lane]) and 160 + lane,
++// 192 + lane, 224 + lane (from qs[32..47] and qh), with coalesced reads of both the packed bytes and the activations.
++#define TQ1_0_MMV_WARPS 4
++template<int ncols_y, int rpw>
++static __global__ void mul_mat_vec_tq1_0(const char * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst,
++        const int nblocks, const int nrows, const int64_t row_bytes, const int64_t y_stride, const int64_t dst_stride) {
++    const int lane = threadIdx.x;
++    const int row0 = (blockIdx.x*TQ1_0_MMV_WARPS + threadIdx.y)*rpw;
++    if (row0 >= nrows) {
++        return;
++    }
++    // byte offsets inside the block (qs at 0..47, qh at 48..51) and trit indices for the three extra elements
++    const int  b1 = 32 + (lane & 15);
++    const int  n1 = lane >> 4;                                   // element 160 + lane
++    const int  n2 = 2 + (lane >> 4);                             // element 192 + lane
++    const bool hi = lane >= 16;
++    const int  b3 = hi ? 48 + ((lane - 16) & 3) : 32 + lane;     // element 224 + lane
++    const int  n3 = hi ? (lane - 16) >> 2 : 4;
++    const uint8_t m1 = n1 ? 3 : 1;                               // 3^n1, n1 in {0, 1}
++    const uint8_t m2 = n2 == 2 ? 9 : 27;                         // 3^n2, n2 in {2, 3}
++    const uint8_t m3 = n3 == 0 ? 1 : n3 == 1 ? 3 : n3 == 2 ? 9 : n3 == 3 ? 27 : 81;
++
++    float acc[rpw][ncols_y];
++#pragma unroll
++    for (int r = 0; r < rpw; ++r) {
++#pragma unroll
++        for (int j = 0; j < ncols_y; ++j) {
++            acc[r][j] = 0.0f;
++        }
++    }
++#pragma unroll 4
++    for (int ib = 0; ib < nblocks; ++ib) {
++        const float * yb = y + (int64_t) ib*QK_K;
++        float yv[ncols_y][8];
++#pragma unroll
++        for (int j = 0; j < ncols_y; ++j) {
++#pragma unroll
++            for (int n = 0; n < 5; ++n) {
++                yv[j][n] = yb[j*y_stride + n*32 + lane];
++            }
++            yv[j][5] = yb[j*y_stride + 160 + lane];
++            yv[j][6] = yb[j*y_stride + 192 + lane];
++            yv[j][7] = yb[j*y_stride + 224 + lane];
++        }
++#pragma unroll
++        for (int r = 0; r < rpw; ++r) {
++            const int row = row0 + r;
++            if (row < nrows) {
++                const block_tq1_0 * xb = (const block_tq1_0 *) (vx + row*row_bytes) + ib;
++                const uint8_t * bytes = (const uint8_t *) xb;
++                const uint8_t q0 = bytes[lane];
++                const uint8_t q1 = bytes[b1];
++                const uint8_t q3 = bytes[b3];
++                float t[8];
++#pragma unroll
++                for (int n = 0; n < 5; ++n) {
++                    t[n] = (float) tq1_0_trit(q0, n);
++                }
++                t[5] = (float) tq1_0_trit_m(q1, m1);
++                t[6] = (float) tq1_0_trit_m(q1, m2);
++                t[7] = (float) tq1_0_trit_m(q3, m3);
++                const float d = __half2float(xb->d);
++#pragma unroll
++                for (int j = 0; j < ncols_y; ++j) {
++                    float s = 0.0f;
++#pragma unroll
++                    for (int e = 0; e < 8; ++e) {
++                        s += t[e] * yv[j][e];
++                    }
++                    acc[r][j] += d * s;
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < rpw; ++r) {
++#pragma unroll
++        for (int j = 0; j < ncols_y; ++j) {
++            float v = acc[r][j];
++#pragma unroll
++            for (int off = 16; off > 0; off >>= 1) {
++                v += __shfl_xor_sync(0xffffffff, v, off, 32);
++            }
++            if (lane == 0 && row0 + r < nrows) {
++                dst[j*dst_stride + row0 + r] = v;
++            }
++        }
++    }
++}
++
++void ggml_cuda_mul_mat_vec_tq1_0(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    GGML_ASSERT(src0->type == GGML_TYPE_TQ1_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(src0->ne[0] % QK_K == 0);
++    const int64_t nrows   = src0->ne[1];
++    const int     ncols_y = src1->ne[1];
++    const int     nblocks = src0->ne[0] / QK_K;
++    const int64_t y_stride   = src1->nb[1] / sizeof(float);
++    const int64_t dst_stride = dst->nb[1] / sizeof(float);
++    const dim3 block(WARP_SIZE, TQ1_0_MMV_WARPS, 1);
++    const int rpw = ncols_y <= 4 ? 1 : 2;
++    const dim3 grid((nrows + TQ1_0_MMV_WARPS*rpw - 1) / (TQ1_0_MMV_WARPS*rpw), 1, 1);
++    cudaStream_t stream = ctx.stream();
++    const char * x = (const char *) src0->data;
++    const float * y = (const float *) src1->data;
++    float * d = (float *) dst->data;
++    switch (ncols_y) {
++#define TQ1_0_CASE(N) case N: if (N <= 4) { mul_mat_vec_tq1_0<N, 1><<<grid, block, 0, stream>>>(x, y, d, nblocks, nrows, src0->nb[1], y_stride, dst_stride); } \
++                              else        { mul_mat_vec_tq1_0<N, 2><<<grid, block, 0, stream>>>(x, y, d, nblocks, nrows, src0->nb[1], y_stride, dst_stride); } break;
++        TQ1_0_CASE(1) TQ1_0_CASE(2) TQ1_0_CASE(3) TQ1_0_CASE(4) TQ1_0_CASE(5) TQ1_0_CASE(6) TQ1_0_CASE(7) TQ1_0_CASE(8)
++#undef TQ1_0_CASE
++        default: GGML_ABORT("mul_mat_vec_tq1_0: at most 8 columns");
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ template<typename dst_t>
+ static void dequantize_row_q2_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+     const int nb = k / QK_K;
+@@ -509,6 +667,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
+             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
+         case GGML_TYPE_Q8_0:
+             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
++        case GGML_TYPE_TQ1_0:
++            return dequantize_row_tq1_0_cuda;
+         case GGML_TYPE_Q2_K:
+             return dequantize_row_q2_K_cuda;
+         case GGML_TYPE_Q3_K:
+@@ -571,6 +731,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
+                 return dequantize_block_q8_0_f16_cuda;
+             }
+             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
++        case GGML_TYPE_TQ1_0:
++            return dequantize_row_tq1_0_cuda;
+         case GGML_TYPE_Q2_K:
+             return dequantize_row_q2_K_cuda;
+         case GGML_TYPE_Q3_K:
+@@ -630,6 +792,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
+             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
+         case GGML_TYPE_Q8_0:
+             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
++        case GGML_TYPE_TQ1_0:
++            return dequantize_row_tq1_0_cuda;
+         case GGML_TYPE_Q2_K:
+             return dequantize_row_q2_K_cuda;
+         case GGML_TYPE_Q3_K:
+diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
+index fb2a1b3bc..ce77e0a7a 100644
+--- a/ggml/src/ggml-cuda/convert.cuh
++++ b/ggml/src/ggml-cuda/convert.cuh
+@@ -16,6 +16,9 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type);
+ 
+ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type);
+ 
++// TQ1_0 weights times up to 8 F32 columns (token generation)
++void ggml_cuda_mul_mat_vec_tq1_0(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
+ // TODO more general support for non-contiguous inputs
+ 
+ template<typename T>
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 8bae60133..8b1c8f96a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2228,6 +2228,18 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+     }
+ 
++    // TQ1_0 (ternary): own mat-vec kernel for token generation, dequantize + cuBLAS otherwise
++    if (src0->type == GGML_TYPE_TQ1_0) {
++        if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ne11 <= 8 && ne02 == 1 && ne03 == 1 &&
++                ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
++                nb00 == ggml_type_size(src0->type) && !ggml_is_transposed(src0)) {
++            ggml_cuda_mul_mat_vec_tq1_0(ctx, src0, src1, dst);
++        } else {
++            ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
++        }
++        return false;
++    }
++
+     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
+     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
+     // Therefore, in such cases use cuBLAS.
+@@ -4254,6 +4266,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                     }
+                 }
+ #endif // GGML_USE_MUSA
++                if (a->type == GGML_TYPE_TQ1_0) {
++                    return op->op == GGML_OP_MUL_MAT;
++                }
+                 switch (a->type) {
+                     case GGML_TYPE_F32:
+                     case GGML_TYPE_F16:
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index fad806d76..3c3fa2d20 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -325,7 +325,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+ }
+ 
+ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
+-    if (!ggml_is_quantized(type)) {
++    if (!ggml_is_quantized(type) || type == GGML_TYPE_TQ1_0) {
+         return false;
+     }
+     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 603697802..c98e4844f 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -80,6 +80,10 @@ static void llama_verify_hadamard_graph(
+             continue;
+         }
+         const ggml_tensor * src = unwrap(node->src[1]);
++        // explicit-post sign mode: the sign multiply follows the Hadamard, so look through it
++        if (src && src->op == GGML_OP_MUL) {
++            src = unwrap(src->src[0]);
++        }
+         const bool transformed = src && src->op == GGML_OP_MUL_MAT &&
+             ((const int32_t *) src->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD &&
+             src->src[0] == it->second.rot;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 948a02ce7..4d1f7ccd9 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1807,10 +1807,13 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
+         x = ggml_cont(ctx0, ggml_permute(ctx0, x, 0, 2, 1, 3));
+         x = ggml_reshape_4d(ctx0, x, t.perm_hd*t.perm_nk*t.perm_rep, ne1, ne2, ne3);
+     }
+-    if (t.signs) {
++    if (t.signs && !hdmd->signs_after) {
+         x = ggml_mul(ctx0, x, t.signs);
+     }
+     x = llama_mul_mat_hadamard(ctx0, x, t.rot);
++    if (t.signs && hdmd->signs_after) {
++        x = ggml_mul(ctx0, x, t.signs); // explicit-post: W_f = W*H*D, so W*x = W_f*(D*(H*x))
++    }
+     res->set_hdmd_input(cur, t.rot, x);
+     return x;
+ }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 225aeb6f9..640c158d3 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2207,14 +2207,15 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+         if (axis != "input-last-dimension") {
+             throw std::runtime_error(format("unsupported prism.hadamard.axis: %s", axis.c_str()));
+         }
+-        if (sign_mode != "identity" && sign_mode != "explicit") {
++        if (sign_mode != "identity" && sign_mode != "explicit" && sign_mode != "explicit-post") {
+             throw std::runtime_error(format("unsupported prism.hadamard.sign_mode: %s", sign_mode.c_str()));
+         }
+         if (weight_names.empty()) {
+             throw std::runtime_error("prism.hadamard.weight_names is empty");
+         }
+ 
+-        if (sign_mode == "explicit") {
++        hdmd.signs_after = sign_mode == "explicit-post";
++        if (sign_mode == "explicit" || sign_mode == "explicit-post") {
+             std::vector<int32_t> sign_widths;
+             std::vector<int32_t> sign_values;
+             ml.get_arr(LLM_KV_PRISM_HADAMARD_SIGN_WIDTHS, sign_widths);
+diff --git a/src/llama-model.h b/src/llama-model.h
+index a1fb968b8..b006f4e83 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -789,6 +789,8 @@ struct llama_hadamard {
+ 
+     bool gdn_v_grouped = false;
+     bool tied_output = false;
++    // explicit-post: the signs multiply the input after the Hadamard (W_f = W*H*D), not before it
++    bool signs_after = false;
+ 
+     llama_hadamard_rotations rot; // folded weight -> activation transform
+     llama_hadamard_rotations inv; // latent lookup table -> inverse transform

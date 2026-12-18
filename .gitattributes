@@ -1,0 +1,4 @@
+# Keep the publisher's original bytes, including unified-diff context spaces.
+model/runtime/*.patch -text -whitespace
+model/LICENSE -text -whitespace
+vendor/llama-ui.tar.gz binary
