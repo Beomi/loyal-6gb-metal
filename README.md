@@ -6,6 +6,20 @@ This llama.cpp fork runs [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loya
 
 [Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [M4 Pro data](benchmarks/m4-pro.json) · [M1 Max data](benchmarks/m1-max.json)
 
+## Metal engine performance
+
+On M4 Pro, this fork decoded **33.57 tokens/s** with the original Loyal GGUF. That is **3.69× (+269%)** versus the community Metal kernel and **4.24× (+324%)** versus llama.cpp with CPU fallback.
+
+| Chip · test (tokens/s) | This fork | Community Metal¹ | Original llama.cpp · CPU fallback |
+|---|---:|---:|---:|
+| M4 Pro · decode (TG128) | **33.57** | 9.09 | 7.92 |
+| M4 Pro · prefill (PP512) | **126.56** | 122.05 | 46.72 |
+| M1 Max · decode² | **40.52** (TG128) | 14.68 (first kernel, reference only) | 4.59 (fallback) |
+
+¹ All M4 Pro builds used llama.cpp b12886 and the required Loyal patch. We ran each test five times without speculative decoding. [Community Metal](benchmarks/m4-pro-community.json) adds [Balint Kardos’s TQ1_0 patch](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f). [Original llama.cpp](benchmarks/llama-cpp-baseline.json) runs unsupported TQ1_0 operations on the CPU.
+
+² The M1 Max row combines historical runs. The two earlier results used 33 input and 24 output tokens. The exact revision of the first Metal kernel is unconfirmed. The [optimized result](benchmarks/m1-max.json) is a five-run TG128 mean at nominal thermal state, so the three numbers are not a controlled comparison.
+
 ## Build and run
 
 Use an Apple Silicon Mac with Xcode Command Line Tools, CMake, and Python 3. Install the Hugging Face CLI (`hf`) to download the model. Run these commands from the repository root.
@@ -64,26 +78,25 @@ The kernel converts activations to symmetric 8-bit integers. AND masks out zero 
 
 The engine reuses the packed weights and the Q3_K output cache across single-token decoding and multi-token verification. It fuses parts of recurrent state storage, normalization, the Hadamard transform, and activation quantization. With optional DFlash2 drafting, Loyal verifies the proposed tokens.
 
-## M4 Pro vs. M1 Max
+## Engine benchmark details
 
-With DFlash2, short Python functions reached **79.69 tokens/s on M4 Pro (17.36×, +1,636%)** and **56.71 tokens/s on M1 Max (12.36×, +1,136%)** relative to the original M1 Max Metal run. Against the faster CPU-only run, those rates were **10.58×** and **7.53×**, respectively.
+The [M4 Pro](benchmarks/m4-pro.json) had a 20-core GPU and 48 GiB of unified memory. The [M1 Max](benchmarks/m1-max.json) had a 32-core GPU and 64 GiB. We tested the machines separately and did not control for differences in thermal conditions.
 
-Each cell shows tokens/s, then the multiple and percentage change from [M1 Max llama.cpp with Metal and CPU fallback](benchmarks/llama-cpp-baseline.json). The reference is **4.59 tokens/s for decoding** and **9.40 tokens/s for prefill** (PP512). The reference used a 33-token prompt and a 24-token reply. The workloads, lengths and, for M4 Pro, hardware differ, so these ratios include more than the effect of the code changes.
+PP512 measures 512-token prompt processing. TG128 measures 128-token generation. Each result averages five runs except the two sustained-load sets, which average three runs each. The M1 Max recorded 40.52 tokens/s at nominal thermal state.
 
-“Off” and “on” refer to DFlash2. A dash means no measurement is available.
+Relative to the original M1 Max fallback run (4.59 tokens/s decode, 9.40 prefill), the rates below are historical ratios. Differences in workload and hardware affect them.
 
-| Workload (tokens/s) | M4 Pro off | M1 Max off | M4 Pro on | M1 Max on |
-|---|---:|---:|---:|---:|
-| **Short Python functions** | **33.39**<br>7.27× (+627%) | **28.34**<br>6.17× (+517%) | **79.69**<br>17.36× (+1,636%) | **56.71**<br>12.36× (+1,136%) |
-| **Mixed workload (next four rows)** | **34.42**<br>7.50× (+650%) | **29.87**<br>6.51× (+551%) | **39.23**<br>8.55× (+755%) | **27.99**<br>6.10× (+510%) |
-| Python code and explanation | 34.89<br>7.60× (+660%) | 42.00<br>9.15× (+815%) | 49.84<br>10.86× (+986%) | 27.72<br>6.04× (+504%) |
-| Math | 34.57<br>7.53× (+653%) | 26.54<br>5.78× (+478%) | 50.80<br>11.07× (+1,007%) | 37.16<br>8.10× (+710%) |
-| Korean explanation | 34.76<br>7.57× (+657%) | 27.75<br>6.05× (+505%) | 32.48<br>7.08× (+608%) | 24.90<br>5.42× (+442%) |
-| English explanation | 33.50<br>7.30× (+630%) | 27.49<br>5.99× (+499%) | 31.83<br>6.93× (+593%) | 25.15<br>5.48× (+448%) |
-| llama-bench PP512 | 126.56<br>13.46× (+1,246%) | — | — | — |
-| llama-bench TG128 | 33.57<br>7.31× (+631%) | 40.52<br>8.83× (+783%) | — | — |
-| TG128 after sustained load 1 | — | 27.00<br>5.88× (+488%) | — | — |
-| TG128 after sustained load 2 | — | 24.69<br>5.38× (+438%) | — | — |
+| Test (tokens/s) | M4 Pro | M1 Max |
+|---|---:|---:|
+| llama-bench PP512 | 126.56<br>13.46× (+1,246%) | — |
+| llama-bench TG128 | 33.57<br>7.31× (+631%) | 40.52<br>8.83× (+783%) |
+| TG128 after sustained load 1 | — | 27.00<br>5.88× (+488%) |
+| TG128 after sustained load 2 | — | 24.69<br>5.38× (+438%) |
+
+```sh
+GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
+  ./llama.cpp/build/bin/llama-bench -m model/loyal-6gb.gguf -ngl 99 -fa on -t 8 -p 512 -n 128 -r 5
+```
 
 ### M1 Max reference measurements
 
@@ -95,28 +108,35 @@ The original tests used llama.cpp b12886 (`1f1e6cb`) with the [required Loyal pa
 | **Naive Metal (CPU fallback)** | **9.40** | **4.59** | 217.95 | 8.52 s |
 | First TQ1_0 Metal kernel | 55.83 | 14.68 | 68.10 | 2.16 s |
 
-### Same-device check on M4 Pro
+### M4 Pro vs. CPU fallback on the same device
 
-We also tested [the build with only the required patch](benchmarks/llama-cpp-baseline.json) on M4 Pro. These ratios use the M4 Pro baseline for each workload. The baseline ran each HTTP prompt once. Rates are in tokens/s, with DFlash2 off unless specified.
+We also tested [the build with only the required patch](benchmarks/llama-cpp-baseline.json) on M4 Pro. These ratios use the M4 Pro baseline for each workload. The baseline ran each HTTP prompt once. Rates are in tokens/s.
 
 - **PP512** 46.72 → 126.56 (2.71×, +171%)
 - **TG128** 7.92 → 33.57 (4.24×, +324%)
-- **Mixed HTTP** 8.08 → 34.42 (4.26×, +326%) · DFlash2 on 39.23 (4.85×, +385%)
-- **Short Python functions** 8.57 → 33.39 (3.89×, +289%) · DFlash2 on 79.69 (9.29×, +829%)
+- **Mixed HTTP** 8.08 → 34.42 (4.26×, +326%)
+- **Short Python functions** 8.57 → 33.39 (3.89×, +289%)
 
-### Benchmark conditions
+## Optional DFlash2 benchmarks
 
-The [M4 Pro](benchmarks/m4-pro.json) had a 20-core GPU and 48 GiB of unified memory. The [M1 Max](benchmarks/m1-max.json) had a 32-core GPU and 64 GiB. We tested the machines separately and did not control for differences in thermal conditions.
+DFlash2 helped most on short Python functions. On the mixed workload it raised M4 Pro throughput from 34.42 to 39.23 tokens/s and reduced M1 Max throughput from 29.87 to 27.99 tokens/s.
+
+“Off” and “on” refer to DFlash2. Ratios use the same historical M1 Max fallback reference (4.59 tokens/s).
+
+| Workload (tokens/s) | M4 Pro off | M1 Max off | M4 Pro on | M1 Max on |
+|---|---:|---:|---:|---:|
+| **Short Python functions** | **33.39**<br>7.27× (+627%) | **28.34**<br>6.17× (+517%) | **79.69**<br>17.36× (+1,636%) | **56.71**<br>12.36× (+1,136%) |
+| **Mixed workload (next four rows)** | **34.42**<br>7.50× (+650%) | **29.87**<br>6.51× (+551%) | **39.23**<br>8.55× (+755%) | **27.99**<br>6.10× (+510%) |
+| Python code and explanation | 34.89<br>7.60× (+660%) | 42.00<br>9.15× (+815%) | 49.84<br>10.86× (+986%) | 27.72<br>6.04× (+504%) |
+| Math | 34.57<br>7.53× (+653%) | 26.54<br>5.78× (+478%) | 50.80<br>11.07× (+1,007%) | 37.16<br>8.10× (+710%) |
+| Korean explanation | 34.76<br>7.57× (+657%) | 27.75<br>6.05× (+505%) | 32.48<br>7.08× (+608%) | 24.90<br>5.42× (+442%) |
+| English explanation | 33.50<br>7.30× (+630%) | 27.49<br>5.99× (+499%) | 31.83<br>6.93× (+593%) | 25.15<br>5.48× (+448%) |
+
+Against M4 Pro’s own CPU fallback, drafting reached 4.85× (+385%) on mixed tasks and 9.29× (+829%) on short Python functions.
 
 - **HTTP tests.** Both servers offloaded all 66 layers to the GPU and split 262,144 context tokens across four slots. We sent one request at a time with thinking off. Decode speed excludes the first token of each response and uses total server decode time. Each mixed response reached 256 tokens. We generated each of six short functions three times per mode, except for one run each on M1 Max with drafting off. We did not test code correctness or fill the context window.
 - **M4 Pro.** We alternated which mode ran first with prompt caching off. The target accepted 94.1% of draft tokens for short functions and 53.4% for mixed tasks (code 59.8%, math 58.2%, Korean 30.3%, English 36.3%). All 18 short requests per mode finished within 512 tokens each. Including prompt processing, they took 49.63 seconds with drafting off and 27.69 seconds with it on. Without the draft model loaded, a separate mixed run reached 34.40 tokens/s.
-- **llama-bench.** PP512 measures 512-token prompt processing. TG128 measures 128-token generation. Each result averages five runs except the two sustained-load sets, which average three runs each. The M1 Max recorded 40.52 tokens/s at nominal thermal state.
 - **M1 Max reasoning tests.** Two additional requests used all 2,048 tokens for reasoning and returned no answer text. Both produced answers with a 256-token reasoning budget.
-
-```sh
-GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
-  ./llama.cpp/build/bin/llama-bench -m model/loyal-6gb.gguf -ngl 99 -fa on -t 8 -p 0 -n 128 -r 5
-```
 
 ## Related guides
 
