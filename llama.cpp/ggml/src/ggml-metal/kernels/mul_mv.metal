@@ -3359,57 +3359,104 @@ inline ushort tq1_mask_lane(ushort lane) {
     return (lane >> 1) | ((lane & 1) << 4);
 }
 
-// Pack four trits in seven bit planes. Each byte lane describes eight independent quartets.
-// The fourth sign fits in a spare sign bit of a zero trit. Reserve the empty mask for
-// four nonzero trits ending in -1, and the unused (mask=1, signs=2) code for all zeros.
+// Pack five output rows into eight words per 32 inputs. A group stores
+// 256 bytes of codes and five original half scales. Pad the last group
+// by repeating its last row. The projection only stores real output rows.
 kernel void kernel_tq1_pack_weights(
-        device const block_tq1_0 * x,
-        device uint * masks,
-        constant uint & count,
-        uint i [[thread_position_in_grid]],
+        device const block_tq1_0 * src,
+        device uint * dst,
+        constant uint2 & shape,
+        uint group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
         ushort lane [[thread_index_in_simdgroup]]) {
-    const uint ib = i/256;
-    if (ib >= count) {
+    const uint rows = shape.y;
+    const uint nb = shape.x/rows;
+    const uint groups = (rows + 4)/5;
+    const uint count = nb*groups;
+    const uint col = group/groups;
+    const uint row = group%groups*5;
+    constexpr uint pow3[5] = {1, 3, 9, 27, 81};
+    uint m[5], n[5];
+    half d[5];
+    FOR_UNROLL (short r = 0; r < 5; ++r) {
+        device const block_tq1_0 & b = src[min(row + r, rows - 1)*nb + col];
+        const int t = tid < 160 ? tq1_0_trit(b.qs[lane], pow3[tid/32]) :
+                      tid < 240 ? tq1_0_trit(b.qs[32 + tid%16], pow3[(tid - 160)/16]) :
+                                  tq1_0_trit(b.qh[tid%4], pow3[(tid - 240)/4]);
+        const int v = simd_shuffle(t, tq1_mask_lane(lane));
+        m[r] = (uint) simd_vote::vote_t(simd_ballot(v != 0));
+        n[r] = (uint) simd_vote::vote_t(simd_ballot(v < 0));
+        d[r] = b.d;
+    }
+    if (lane != 0) {
         return;
     }
-    const ushort r = i%256;
-    device const block_tq1_0 & b = x[ib];
-    constexpr uint pow3[5] = {1, 3, 9, 27, 81};
-    const int t = r < 160 ? tq1_0_trit(b.qs[lane], pow3[r/32]) :
-                  r < 240 ? tq1_0_trit(b.qs[32 + r%16], pow3[(r - 160)/16]) :
-                            tq1_0_trit(b.qh[r%4], pow3[(r - 240)/4]);
-    const int v = simd_shuffle(t, tq1_mask_lane(lane));
-    const uint nz = (uint) simd_vote::vote_t(simd_ballot(v != 0));
-    const uint neg = (uint) simd_vote::vote_t(simd_ballot(v < 0));
-    if (lane == 0) {
-        const uint nz0 = nz & 255;
-        const uint nz1 = (nz >> 8) & 255;
-        const uint nz2 = (nz >> 16) & 255;
-        const uint last = neg >> 24;
-        const uint empty = ~(nz0 | nz1 | nz2 | (nz >> 24)) & 255;
-        const uint full = nz0 & nz1 & nz2 & last;
-        const uint s = (neg & 0xffffff) | (last & ~nz0) | ((last & nz0 & ~nz1) << 8) |
-                       ((last & nz0 & nz1 & ~nz2) << 16) | (empty << 8);
-        masks[i/32] = (nz & ~(full*0x01010101u)) | empty;
-        ((device ushort *) (masks + 8*count))[i/32] = (ushort) s;
-        ((device uchar  *) (masks + 12*count))[i/32] = (uchar) (s >> 16);
-        if (r == 0) {
-            ((device half *) (masks + 14*count))[ib] = b.d;
-        }
+
+    // Encode the first three trits with two spare-sign markers. When all
+    // are nonzero and the third is negative, clear the third presence bit.
+    const uint full = m[0] & m[1] & n[2];
+    const uint p = n[0] | (n[2] & ~m[0]) | full;
+    const uint q = n[1] | (n[2] & m[0] & ~m[1]);
+    const uint x = (m[0] & ~full) | (full & ~n[0] & n[1]);
+    const uint y = (m[1] & ~full) | (full & n[0]);
+    const uint z = m[2] & ~full;
+
+    // The last pair has eight nonempty states. For (0,0), use the unused
+    // prefix x=0, y=0, q=1 and move these three bits to the pair instead.
+    const uint empty = ~(m[3] | m[4]);
+    const uint both = m[3] & m[4];
+    const uint a = both | (empty & x);
+    const uint b = (both & (n[3] ^ n[4])) | (m[3] & ~m[4]) | (empty & y);
+    const uint c = n[3] | (~m[3] & n[4]) | (empty & q);
+    const uint idx = group*8 + sg;
+    ((device uint4 *) dst)[idx] = uint4(x & ~empty, y & ~empty, z, a);
+    ((device uint4 *) (dst + 32*count))[idx] = uint4(b, p, q | empty, c);
+    if (sg == 0) {
+        device half * scales = (device half *) (dst + 64*count);
+        ((device half4 *) scales)[group] = half4(d[0], d[1], d[2], d[3]);
+        scales[4*count + group] = d[4];
     }
 }
 
-struct tq1_bits {
-    uint plane[8][8];
-    float d;
-};
+// Reconstruct 32 trits at a time for GEMV, or two groups of 32 for MMA.
+// The sign of a zero trit is unused. Apply the presence mask before use.
+template<typename T>
+inline void tq1_unpack_five(
+        T x, T y, T z, T a, T b, T p, T q, T c,
+        thread T (&m)[5], thread T (&n)[5]) {
+    const T empty = q & ~(x | y);
+    x |= empty & a;
+    y |= empty & b;
+    q &= ~(empty & ~c);
+    const T last = (p & ~x) | (q & ~y);
+    const T full = last & ~z;
+    m[0] = x | full;
+    m[1] = y | full;
+    m[2] = z | full;
+    m[3] = (a | b) & ~empty;
+    m[4] = (a | ~b) & ~empty;
+    n[0] = p ^ (full & ~y);
+    n[1] = q;
+    n[2] = last;
+    n[3] = c;
+    n[4] = b ^ c;
+}
+
+inline void tq1_scales_five(device const half * scales, uint block, uint count, thread half (&d)[5]) {
+    const half4 v = ((device const half4 *) scales)[block];
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        d[r] = v[r];
+    }
+    d[4] = scales[4*count + block];
+}
 
 // Use the same 256-value range and symmetric int8 rounding as the CPU Q8_K dot product.
 template<bool mma>
 inline void tq1_write_bits(
         float value,
         threadgroup float * mx,
-        device tq1_bits * bits,
+        device uint * bits,
         uint ib,
         ushort tid,
         ushort lane,
@@ -3441,27 +3488,20 @@ inline void tq1_write_bits(
             }
         }
     } else {
-        const uint v = simd_shuffle(q, tq1_mask_lane(lane));
+        // Q8 is symmetric. One's complement represents all values in [-127, 127].
+        const uint v = simd_shuffle(q - (q >> 31), tq1_mask_lane(lane));
         FOR_UNROLL (short j = 0; j < 8; ++j) {
             const uint mask = (uint) simd_vote::vote_t(simd_ballot((v & (1u << j)) != 0));
             if (lane == j) {
-                if (cols >= 2 && cols <= 6) {
-                    // Keep activation masks contiguous for the same input block.
-                    const uint k = ib - col*nb;
-                    ((device uint *) bits)[((k*cols + col)*8 + sg)*8 + j] = mask;
-                } else {
-                    bits[ib].plane[sg][j] = mask;
-                }
+                const uint k = ib - col*nb;
+                bits[((k*cols + col)*8 + sg)*8 + j] = mask;
             }
         }
     }
     if (!mma && tid == 0) {
         const float factor = d != 0.0f ? 1.0f/scale : 0.0f;
-        if (cols >= 2 && cols <= 6) {
-            ((device float *) bits)[64*nb*cols + ib] = factor;
-        } else {
-            bits[ib].d = factor;
-        }
+        // Keep the masks contiguous. Store one FP32 scale per block at the end.
+        bits[64*nb*cols + ib] = as_type<uint>(factor);
     }
 }
 
@@ -3469,7 +3509,7 @@ inline void tq1_write_bits(
 template<bool mma>
 kernel void kernel_tq1_encode_q8_impl(
         device const float * x,
-        device tq1_bits * bits,
+        device uint * bits,
         uint2 group [[threadgroup_position_in_grid]],
         uint2 groups [[threadgroups_per_grid]],
         ushort tid [[thread_index_in_threadgroup]],
@@ -3485,7 +3525,7 @@ kernel void kernel_tq1_mul_encode_q8_impl(
         device const float * x,
         device const float * factors,
         device float * out,
-        device tq1_bits * bits,
+        device uint * bits,
         uint2 group [[threadgroup_position_in_grid]],
         uint2 groups [[threadgroups_per_grid]],
         ushort tid [[thread_index_in_threadgroup]],
@@ -3498,6 +3538,73 @@ kernel void kernel_tq1_mul_encode_q8_impl(
     tq1_write_bits<mma>(v, mx, bits, ib, tid, lane, sg, groups.x, groups.y, group.y);
 }
 
+inline float tq1_fwht_tile(float v, threadgroup float * tile, ushort tid, ushort lane, ushort sg) {
+    // First five butterfly steps within a SIMD group, then transpose in threadgroup
+    // memory so that the remaining five steps can use the same shuffle pattern.
+    FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
+        const float w = simd_shuffle_xor(v, i);
+        v = (lane & i) ? w - v : w + v;
+    }
+    tile[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ushort p = lane*32 + sg;
+    v = tile[p];
+    FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
+        const float w = simd_shuffle_xor(v, i);
+        v = (lane & i) ? w - v : w + v;
+    }
+    tile[p] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return tile[tid];
+}
+
+// After preflight the only consumer is a TQ1 projection in this encoder.
+template<bool recurrent>
+kernel void kernel_tq1_transform(
+        device const float * x,
+        device const float * gain,
+        device const float * y,
+        device const float * signs,
+        device uint * bits,
+        constant float & eps,
+        uint group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float4 values[256];
+    threadgroup float * tile = (threadgroup float *) values;
+    threadgroup float mx[32];
+    const uint idx = group*1024 + tid;
+    float v;
+    if (recurrent) {
+        if (tid < 256) {
+            const ushort head = group*8 + sg;
+            const ushort pos = (head/3 + (head%3)*16)*32 + lane;
+            const float4 a = ((device const float4 *) x)[pos];
+            const float4 z = ((device const float4 *) y)[pos];
+            const float scale = 1.0f/sqrt(simd_sum(dot(a, a))/128.0f + eps);
+            // Same-lane shuffles keep Metal from reassociating these products.
+            // Round at the same points as the separate normalization and SiLU kernels.
+            const float4 scaled = simd_shuffle(a*scale, lane);
+            const float4 norm = simd_shuffle(scaled*((device const float4 *) gain)[lane], lane);
+            const float4 gate = simd_shuffle(z/(1.0f + exp(-z)), lane);
+            values[tid] = (norm*gate)*(1.0f/32.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        v = tile[tid];
+    } else {
+        const float a = x[idx];
+        const float silu = a/(1.0f + exp(-a));
+        v = (silu*y[idx])*(1.0f/32.0f);
+    }
+    v = tq1_fwht_tile(v, tile, tid, lane, sg)*signs[idx];
+    tq1_write_bits<false>(v, mx + (sg/8)*8, bits, idx/256, tid%256, lane, sg%8, recurrent ? 24 : 68, 1, 0);
+}
+
+typedef decltype(kernel_tq1_transform<true>) kernel_tq1_transform_t;
+template [[host_name("kernel_tq1_gdn_fwht")]]    kernel kernel_tq1_transform_t kernel_tq1_transform<true>;
+template [[host_name("kernel_tq1_swiglu_fwht")]] kernel kernel_tq1_transform_t kernel_tq1_transform<false>;
+
 // Qwen 5120-wide decode: compute the common RMS in each 1024-value Hadamard tile.
 kernel void kernel_tq1_rms_fwht_q8(
         device const float4 * x,
@@ -3506,7 +3613,7 @@ kernel void kernel_tq1_rms_fwht_q8(
         device float * normalized,
         device float * raw,
         device float * dst,
-        device tq1_bits * bits,
+        device uint * bits,
         constant float & eps,
         uint group [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]],
@@ -3532,23 +3639,7 @@ kernel void kernel_tq1_rms_fwht_q8(
     normalized[idx] = z[idx%4];
     float v = z[idx%4]*(1.0f/32.0f);
 
-    // First five butterfly steps within a SIMD group, then transpose in threadgroup
-    // memory so that the remaining five steps can use the same shuffle pattern.
-    FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
-        const float w = simd_shuffle_xor(v, i);
-        v = (lane & i) ? w - v : w + v;
-    }
-    tile[tid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const ushort p = lane*32 + sg;
-    v = tile[p];
-    FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
-        const float w = simd_shuffle_xor(v, i);
-        v = (lane & i) ? w - v : w + v;
-    }
-    tile[p] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    v = tile[tid];
+    v = tq1_fwht_tile(v, tile, tid, lane, sg);
     if (raw != dst) {
         raw[idx] = v;
     }
@@ -3557,22 +3648,27 @@ kernel void kernel_tq1_rms_fwht_q8(
     tq1_write_bits<false>(v, mx + (sg/8)*8, bits, idx/256, tid%256, lane, sg%8, 20, 1, 0);
 }
 
-// Decode the same four-trit, seven-bit format used by the single-token path.
-// Each pair of bits becomes a signed ternary code (00, 01 or 11).
-inline uint4 tq1_matrix_codes(device const uint * masks, uint idx, uint count) {
-    const uint2 raw = ((device const uint2 *) masks)[idx];
-    const uint2 s = uint2(((device const ushort2 *) (masks + 8*count))[idx]) |
-                   (uint2(((device const uchar2  *) (masks + 12*count))[idx]) << 16);
-    const uint2 nz = raw | (raw >> 16);
-    const uint2 full = ~(nz | (nz >> 8)) & 255;
-    const uint2 spare = s & ~raw;
-    const uint2 high = spare | (spare >> 8) | (spare >> 16);
-    const uint2 clear = high & ~(raw >> 24) & ~full & 255;
-    const uint2 m = (raw | (full*0x01010101u)) & ~clear;
-    const uint2 n = (s | ((high | full) << 24)) & m;
-    const uint2 a = (m & 0x55555555u) | ((n << 1) & 0xaaaaaaaau);
-    const uint2 b = ((m >> 1) & 0x55555555u) | (n & 0xaaaaaaaau);
-    return uint4(a.x, b.x, a.y, b.y);
+// Each lane computes two adjacent columns of five output tiles.
+inline void tq1_matrix_codes(
+        device const uint * masks,
+        uint block, ushort fn, uint count,
+        thread uint4 (&codes)[5]) {
+    const uint idx = block*8 + fn;
+    device const uint4 * lo = (device const uint4 *) masks;
+    device const uint4 * hi = lo + 8*count;
+    const uint4 l0 = lo[idx];
+    const uint4 l1 = lo[idx + 1];
+    const uint4 h0 = hi[idx];
+    const uint4 h1 = hi[idx + 1];
+    uint2 m[5], n[5];
+    tq1_unpack_five(uint2(l0.x, l1.x), uint2(l0.y, l1.y), uint2(l0.z, l1.z), uint2(l0.w, l1.w),
+                    uint2(h0.x, h1.x), uint2(h0.y, h1.y), uint2(h0.z, h1.z), uint2(h0.w, h1.w), m, n);
+    FOR_UNROLL (short r = 0; r < 5; ++r) {
+        const uint2 neg = n[r] & m[r];
+        const uint2 a = (m[r] & 0x55555555u) | ((neg << 1) & 0xaaaaaaaau);
+        const uint2 b = ((m[r] >> 1) & 0x55555555u) | (neg & 0xaaaaaaaau);
+        codes[r] = uint4(a.x, b.x, a.y, b.y);
+    }
 }
 
 // Lay out the FP16 activation fragments for a SIMD-group matrix multiply.
@@ -3606,26 +3702,25 @@ kernel void kernel_tq1_batch(
         uint2 group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr short nr = 2;
+    constexpr short nr = 5;
     constexpr short nsg = 4;
     const uint nb = shape.x;
     const uint rows = shape.y;
-    const uint count = nb*rows;
+    const uint groups = (rows + 4)/5;
+    const uint count = nb*groups;
     const uint first = group.x*nr*8;
     const ushort fm = ((lane/4) & 4) + ((lane/2)%4);
     const ushort fn = ((lane/4) & 2)*2 + (lane%2)*2;
-    device const half * deltas = (device const half *) (masks + 14*count);
+    device const half * deltas = (device const half *) (masks + 64*count);
     threadgroup float2 partial[nsg*tiles*nr*32];
     float2 total[nr][tiles] = {};
 
     for (uint ib = sg; ib < nb; ib += nsg) {
         uint4 codes[nr];
-        float d[nr];
-        FOR_UNROLL (short r = 0; r < nr; ++r) {
-            const uint block = (first + r*8 + fm)*nb + ib;
-            codes[r] = tq1_matrix_codes(masks, block*4 + fn/2, count);
-            d[r] = 0.5f*float(deltas[block]);
-        }
+        half delta[nr];
+        const uint block = ib*groups + min(group.x*8 + fm, groups - 1);
+        tq1_matrix_codes(masks, block, fn, count, codes);
+        tq1_scales_five(deltas, block, count, delta);
         simdgroup_float8x8 sums[nr][tiles];
         FOR_UNROLL (short r = 0; r < nr; ++r) {
             FOR_UNROLL (short c = 0; c < tiles; ++c) {
@@ -3654,7 +3749,7 @@ kernel void kernel_tq1_batch(
         }
         FOR_UNROLL (short r = 0; r < nr; ++r) {
             FOR_UNROLL (short c = 0; c < tiles; ++c) {
-                total[r][c] += float2(sums[r][c].thread_elements()[0], sums[r][c].thread_elements()[1])*d[r];
+                total[r][c] += float2(sums[r][c].thread_elements()[0], sums[r][c].thread_elements()[1])*(0.5f*float(delta[r]));
             }
         }
     }
@@ -3669,7 +3764,10 @@ kernel void kernel_tq1_batch(
         FOR_UNROLL (short j = 0; j < nsg; ++j) {
             sum += partial[(i*nsg + j)*32 + lane];
         }
-        const uint row = first + (i/tiles)*8 + fm;
+        const uint row = first + nr*fm + i/tiles;
+        if (row >= rows) {
+            continue;
+        }
         const uint col = (group.y*tiles + i%tiles)*8 + fn;
         if (col < shape.z) {
             out[col*rows + row] = sum.x;
@@ -3692,7 +3790,7 @@ typedef decltype(kernel_tq1_mul_encode_q8_impl<true>) kernel_tq1_mul_encode_q8_t
 template [[host_name("kernel_tq1_mul_encode_q8")]] kernel kernel_tq1_mul_encode_q8_t kernel_tq1_mul_encode_q8_impl<false>;
 template [[host_name("kernel_tq1_mul_encode_q8_mma")]] kernel kernel_tq1_mul_encode_q8_t kernel_tq1_mul_encode_q8_impl<true>;
 
-// One SIMD group handles two 8x8 tiles of (output rows, token positions).
+// One SIMD group handles five 8x8 tiles of (output rows, token positions).
 // Input coordinates follow the same Apple SIMD matrix layout as mul_mv_mma.
 // A word represents two groups of eight trits. Shift the pair into bits 15:14
 // of half2 to reinterpret 00, 01 and 11 as +0, +2 and -2. There is no per-weight
@@ -3709,13 +3807,14 @@ kernel void kernel_tq1_q8_mma(
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
     constexpr short nsg = 8;
-    constexpr short tiles = 2;
+    constexpr short tiles = 5;
     const uint nb = shape.x;
     const uint rows = shape.y;
+    const uint groups = (rows + 4)/5;
     const ushort fm = ((lane/4) & 4) + ((lane/2)%4);
     const ushort fn = ((lane/4) & 2)*2 + (lane%2)*2;
     const uint first = group*8*tiles;
-    device const half * deltas = (device const half *) (data + 14*nb*rows);
+    device const half * deltas = (device const half *) (data + 64*nb*groups);
     device const float2 * scales = (device const float2 *) (y + nb*1024);
     threadgroup float2 partials[nsg*tiles*32];
     float2 tot[tiles] = {};
@@ -3723,11 +3822,9 @@ kernel void kernel_tq1_q8_mma(
     for (uint ib = sg; ib < nb; ib += nsg) {
         uint4 packed[tiles];
         half d[tiles];
-        FOR_UNROLL (short r = 0; r < tiles; ++r) {
-            const uint bi = (first + 8*r + fm)*nb + ib;
-            packed[r] = tq1_matrix_codes(data, bi*4 + fn/2, nb*rows);
-            d[r] = deltas[bi];
-        }
+        const uint block = ib*groups + min(group*8 + fm, groups - 1);
+        tq1_matrix_codes(data, block, fn, nb*groups, packed);
+        tq1_scales_five(deltas, block, nb*groups, d);
         const float2 dy = scales[ib*4 + fn/2];
         simdgroup_float8x8 sums[tiles];
         FOR_UNROLL (short r = 0; r < tiles; ++r) {
@@ -3762,9 +3859,9 @@ kernel void kernel_tq1_q8_mma(
         FOR_UNROLL (short j = 0; j < nsg; ++j) {
             sum += partials[(sg*nsg + j)*32 + lane];
         }
-        const uint row = first + 8*sg + fm;
+        const uint row = first + tiles*fm + sg;
         FOR_UNROLL (ushort e = 0; e < 2; ++e) {
-            if (uint(fn + e) < shape.z) {
+            if (row < rows && uint(fn + e) < shape.z) {
                 const uint pos = (fn + e)*rows + row;
                 dst[pos] = shape.w ? sum[e] + residual[pos] : sum[e];
             }
@@ -3772,70 +3869,60 @@ kernel void kernel_tq1_q8_mma(
     }
 }
 
-template<short nc, short nr, bool add = false>
+template<short nc, bool add = false>
 kernel void kernel_mul_mv_tq1_popcount(
         device const uint * masks,
-        device const tq1_bits * bits,
+        device const uint * bits,
         device float * out,
         constant uint2 & shape,
         device const float * residual,
         uint group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short nr = 5;
     const uint nb = shape.x;
-    const uint row = (group*2 + sg)*nr;
-    // Four rows are always aligned. An odd number of four-row groups
-    // may leave the last SIMD group of the threadgroup unused.
-    if (row >= shape.y) {
+    const uint groups = (shape.y + nr - 1)/nr;
+    const uint g = group*(nc == 1 ? 8 : 2) + sg;
+    if (g >= groups) {
         return;
     }
+    const uint row = g*nr;
     const uint l = lane%8;
-    const uint count = shape.y*nb;
-    device const ushort * lo = (device const ushort *) (masks + count*8);
-    device const uchar * hi = (device const uchar *) (masks + count*12);
-    device const half * scales = (device const half *) (masks + count*14);
+    const uint count = groups*nb;
+    device const uint4 * lo = (device const uint4 *) masks;
+    device const uint4 * hi = lo + 8*count;
+    device const half * scales = (device const half *) (masks + 64*count);
     float sums[nc][nr] = {};
 
     for (uint ib = lane/8; ib < nb; ib += 4) {
-        uint2 w[nr];
-        float d[nr];
-        FOR_UNROLL (short r = 0; r < nr; ++r) {
-            const uint block = (row + r)*nb + ib;
-            const uint idx = block*8 + l;
-            const uint raw = masks[idx];
-            const uint s = uint(lo[idx]) | (uint(hi[idx]) << 16);
-            const uint nz = raw | (raw >> 16);
-            const uint full = ~(nz | (nz >> 8)) & 255;
-            const uint spare = s & ~raw;
-            const uint high = spare | (spare >> 8) | (spare >> 16);
-            const uint clear = high & ~(raw >> 24) & ~full & 255;
-            w[r].x = (raw | (full*0x01010101u)) & ~clear;
-            w[r].y = (s | ((high | full) << 24)) & w[r].x;
-            d[r] = float(scales[block]);
-        }
+        const uint block = ib*groups + g;
+        const uint idx = block*8 + l;
+        const uint4 a = lo[idx];
+        const uint4 b = hi[idx];
+        uint m[nr], n[nr];
+        half d[nr];
+        tq1_unpack_five(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, m, n);
+        tq1_scales_five(scales, block, count, d);
         FOR_UNROLL (short col = 0; col < nc; ++col) {
-            constexpr bool packed = nc >= 2 && nc <= 6;
-            const uint id = col*nb + ib;
-            const float scale = packed ? ((device const float *) bits)[64*nc*nb + id] : bits[id].d;
+            const float scale = as_type<float>(bits[64*nc*nb + col*nb + ib]);
             uint planes[8];
             FOR_UNROLL (short j = 0; j < 8; ++j) {
-                planes[j] = packed ? ((device const uint *) bits)[((ib*nc + col)*8 + l)*8 + j]
-                                   : bits[id].plane[l][j];
+                planes[j] = bits[((ib*nc + col)*8 + l)*8 + j];
             }
             FOR_UNROLL (short r = 0; r < nr; ++r) {
-                // For -1 weights the inverted int8 bits represent -x - 1.
-                int dot = (int) popcount(w[r].y);
+                // The bit weights sum to zero, so XOR negates x without a correction.
+                int dot = 0;
                 FOR_UNROLL (short j = 0; j < 8; ++j) {
-                    dot += (int) popcount((planes[j] ^ w[r].y) & w[r].x)*(j == 7 ? -128 : (1 << j));
+                    dot += (int) popcount((planes[j] ^ n[r]) & m[r])*(j == 7 ? -127 : (1 << j));
                 }
-                sums[col][r] += float(dot)*(d[r]*scale);
+                sums[col][r] += float(dot)*(float(d[r])*scale);
             }
         }
     }
     FOR_UNROLL (short col = 0; col < nc; ++col) {
         FOR_UNROLL (short r = 0; r < nr; ++r) {
             const float value = simd_sum(sums[col][r]);
-            if (lane == 0) {
+            if (lane == 0 && row + r < shape.y) {
                 const uint pos = col*shape.y + row + r;
                 out[pos] = add ? value + residual[pos] : value;
             }
@@ -3843,24 +3930,24 @@ kernel void kernel_mul_mv_tq1_popcount(
     }
 }
 
-typedef decltype(kernel_mul_mv_tq1_popcount<1, 2>) kernel_tq1_bits_t;
-template [[host_name("kernel_mul_mv_tq1_popcount_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, 2>;
-template [[host_name("kernel_mul_mv_tq1_popcount_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 4>;
-template [[host_name("kernel_mul_mv_tq1_popcount_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 4>;
-template [[host_name("kernel_mul_mv_tq1_popcount_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 4>;
-template [[host_name("kernel_mul_mv_tq1_popcount_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 4>;
-template [[host_name("kernel_mul_mv_tq1_popcount_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 4>;
-template [[host_name("kernel_mul_mv_tq1_popcount_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7, 2>;
-template [[host_name("kernel_mul_mv_tq1_popcount_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8, 2>;
+typedef decltype(kernel_mul_mv_tq1_popcount<1>) kernel_tq1_bits_t;
+template [[host_name("kernel_mul_mv_tq1_popcount_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1>;
+template [[host_name("kernel_mul_mv_tq1_popcount_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3>;
+template [[host_name("kernel_mul_mv_tq1_popcount_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4>;
+template [[host_name("kernel_mul_mv_tq1_popcount_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5>;
+template [[host_name("kernel_mul_mv_tq1_popcount_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6>;
+template [[host_name("kernel_mul_mv_tq1_popcount_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7>;
+template [[host_name("kernel_mul_mv_tq1_popcount_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8>;
 
-template [[host_name("kernel_mul_mv_tq1_popcount_add_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, 2, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 4, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 4, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 4, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 4, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 4, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7, 2, true>;
-template [[host_name("kernel_mul_mv_tq1_popcount_add_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8, true>;
 
 template<int nr0, typename args_t>
 void kernel_mul_mv_tq1_0_f32_impl(
