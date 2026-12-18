@@ -64,38 +64,30 @@ The kernel converts activations to symmetric 8-bit integers. AND masks out zero 
 
 The engine reuses the packed weights and the Q3_K output cache across single-token decoding and multi-token verification. It fuses parts of recurrent state storage, normalization, the Hadamard transform, and activation quantization. With optional DFlash2 drafting, Loyal verifies the proposed tokens.
 
-## M4 Pro benchmarks
+## M4 Pro vs. M1 Max
 
-On a 20-core GPU with 48 GiB of unified memory, **DFlash2 increased decoding speed from 33.39 to 79.69 tokens/s (2.39×) for short Python functions**. It also sped up the math and longer coding prompts, but slowed down both prose explanations.
+With DFlash2 enabled, short Python functions averaged **79.69 tokens/s on M4 Pro** and **56.71 tokens/s on M1 Max**. On the four mixed prompts, drafting improved throughput on M4 Pro and reduced it on M1 Max.
 
-| HTTP workload | DFlash2 off (tokens/s) | DFlash2 on (tokens/s) | Draft tokens accepted |
-|---|---:|---:|---:|
-| Short Python functions, 6 prompts × 3 runs | 33.39 | **79.69** | 94.1% |
-| **Mixed workload, 4 prompts below** | **34.42** | **39.23** | **53.4%** |
-| Python code and explanation | 34.89 | 49.84 | 59.8% |
-| Math | 34.57 | 50.80 | 58.2% |
-| Korean explanation | 34.76 | 32.48 | 30.3% |
-| English explanation | 33.50 | 31.83 | 36.3% |
+“Off” and “on” refer to DFlash2. A dash means no measurement is available.
 
-We alternated which mode ran first on the same server, with one request at a time, thinking and prompt caching off, and 262,144 context tokens split across four slots. Rates exclude the first token of each response and use total server decode time. All mixed responses hit the 256-token limit. All short functions finished within 512 tokens. Including prompt processing, the 18 short requests took 49.63 seconds without drafting and 27.69 seconds with drafting. We did not test code correctness.
+| Workload (tokens/s) | M4 Pro off | M1 Max off | M4 Pro on | M1 Max on |
+|---|---:|---:|---:|---:|
+| **Short Python functions** | **33.39** | **28.34** | **79.69** | **56.71** |
+| **Mixed workload (next four rows)** | **34.42** | **29.87** | **39.23** | **27.99** |
+| Python code and explanation | 34.89 | 42.00 | 49.84 | 27.72 |
+| Math | 34.57 | 26.54 | 50.80 | 37.16 |
+| Korean explanation | 34.76 | 27.75 | 32.48 | 24.90 |
+| English explanation | 33.50 | 27.49 | 31.83 | 25.15 |
+| llama-bench PP512 | 126.56 | — | — | — |
+| llama-bench TG128 | 33.57 | 40.52 | — | — |
+| TG128 after sustained load | — | 27.00 / 24.69 | — | — |
 
-In a separate run without the draft model loaded, the mixed workload reached 34.40 tokens/s. Over five runs, `llama-bench` averaged **126.56 tokens/s** for 512-token prompt processing and **33.57 tokens/s** for 128-token generation. [View the measurements](benchmarks/m4-pro.json).
+The [M4 Pro](benchmarks/m4-pro.json) had a 20-core GPU and 48 GiB of unified memory. The [M1 Max](benchmarks/m1-max.json) had a 32-core GPU and 64 GiB. We tested the machines separately and did not control for differences in thermal conditions.
 
-## M1 Max benchmarks
-
-The test Mac had a 32-core GPU and 64 GiB of unified memory. With `--gpu-layers 99`, all 66 layers ran on the GPU. The context window was set to 262,144 tokens. We did not test a full context window.
-
-**General single-request decoding fell short of 50 tokens per second.** The short Python tasks averaged 56.71 tokens per second with drafting enabled.
-
-| Workload | Decode tokens/s |
-|---|---:|
-| 4 mixed tasks, 256 tokens each | 29.87 |
-| Same mixed tasks with drafting | 27.99 |
-| 6 short Python functions, each generated three times with drafting | 56.71 |
-| llama-bench without drafting at nominal thermal state, 128 tokens per run, mean of 5 runs | 40.52 |
-| llama-bench after sustained load, mean of 3 runs per set | 27.00 / 24.69 |
-
-For HTTP tests, we sent one request at a time. We divided the total number of tokens after the first token of each response by the total server decode time. In two tests with thinking enabled, the model spent the entire 2,048-token allowance on reasoning and returned no answer text. Both requests produced answers when repeated with a 256-token reasoning budget. Evaluate answer quality separately from speed.
+- **HTTP tests.** Both servers offloaded all 66 layers to the GPU and split 262,144 context tokens across four slots. We sent one request at a time with thinking off. Decode speed excludes the first token of each response and uses total server decode time. Each mixed response reached 256 tokens. We generated each of six short functions three times per mode, except for one run each on M1 Max with drafting off. We did not test code correctness or fill the context window.
+- **M4 Pro.** We alternated which mode ran first with prompt caching off. The target accepted 94.1% of draft tokens for short functions and 53.4% for mixed tasks (code 59.8%, math 58.2%, Korean 30.3%, English 36.3%). All 18 short requests per mode finished within 512 tokens each. Including prompt processing, they took 49.63 seconds with drafting off and 27.69 seconds with it on. Without the draft model loaded, a separate mixed run reached 34.40 tokens/s.
+- **llama-bench.** PP512 measures 512-token prompt processing. TG128 measures 128-token generation. Each result averages five runs except the two sustained-load sets, which average three runs each. The M1 Max recorded 40.52 tokens/s at nominal thermal state.
+- **M1 Max reasoning tests.** Two additional requests used all 2,048 tokens for reasoning and returned no answer text. Both produced answers with a 256-token reasoning budget.
 
 ```sh
 GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 \
