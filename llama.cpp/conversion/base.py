@@ -1039,11 +1039,11 @@ class ModelBase:
         if transform.get("name") != "normalized-signed-sylvester-walsh-hadamard":
             raise ValueError(f"Unsupported Hadamard transform: {transform.get('name')!r}")
         sign_mode = transform.get("sign_mode")
-        if sign_mode not in ("identity", "explicit"):
+        if sign_mode not in ("identity", "explicit", "explicit-post"):
             raise ValueError(f"Unsupported Hadamard sign mode: {sign_mode!r}")
         sign_widths: list[int] = []
         sign_values: list[int] = []
-        if sign_mode == "explicit":
+        if sign_mode in ("explicit", "explicit-post"):
             signs = manifest.get("signs")
             if not isinstance(signs, dict) or not signs:
                 raise ValueError("explicit sign mode requires a signs table")
@@ -1156,7 +1156,7 @@ class ModelBase:
         self.gguf_writer.add_prism_hadamard_axis("input-last-dimension")
         self.gguf_writer.add_prism_hadamard_sign_mode(sign_mode)
         self.gguf_writer.add_prism_hadamard_weight_names(weight_names)
-        if sign_mode == "explicit":
+        if sign_mode in ("explicit", "explicit-post"):
             self.gguf_writer.add_prism_hadamard_sign_widths(sign_widths)
             self.gguf_writer.add_prism_hadamard_sign_values(sign_values)
         if inverse_weight_names:

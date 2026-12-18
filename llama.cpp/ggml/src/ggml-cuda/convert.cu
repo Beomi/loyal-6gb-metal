@@ -275,6 +275,164 @@ static void dequantize_block_q8_0_f16_cuda(const void * __restrict__ vx, half * 
     }
 }
 
+
+// ---- TQ1_0 (ternary) ------------------------------------------------------------------------------------------------
+// Element r of a block (dequantize_row_tq1_0 order): r < 160 -> qs[r % 32], trit r / 32; r < 240 -> qs[32 + (r-160) % 16],
+// trit (r-160) / 16; else qh[(r-240) % 4], trit (r-240) / 4. Trit n of a byte b: q = (uint8_t)(b * 3^n), ((q*3) >> 8) - 1.
+static __device__ __forceinline__ int tq1_0_trit(const uint8_t b, const int n) {
+    const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    const uint8_t q = (uint8_t) (b * pow3[n]);
+    return (int) (((uint16_t) q * 3) >> 8) - 1;
+}
+
+static __device__ __forceinline__ int tq1_0_trit_m(const uint8_t b, const uint8_t mul) {
+    const uint8_t q = (uint8_t) (b * mul);
+    return (int) (((uint16_t) q * 3) >> 8) - 1;
+}
+
+static __device__ __forceinline__ int tq1_0_get(const block_tq1_0 * x, const int r) {
+    if (r < 160) {
+        return tq1_0_trit(x->qs[r % 32], r / 32);
+    }
+    if (r < 240) {
+        const int s = r - 160;
+        return tq1_0_trit(x->qs[32 + s % 16], s / 16);
+    }
+    const int s = r - 240;
+    return tq1_0_trit(x->qh[s % 4], s / 4);
+}
+
+template<typename dst_t>
+static __global__ void dequantize_block_tq1_0(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+    const block_tq1_0 * x = (const block_tq1_0 *) vx + i;
+    const int r = threadIdx.x;
+    const float d = __half2float(x->d);
+    yy[i*QK_K + r] = ggml_cuda_cast<dst_t>(d * (float) tq1_0_get(x, r));
+}
+
+template<typename dst_t>
+static void dequantize_row_tq1_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int64_t nb = k / QK_K;
+    dequantize_block_tq1_0<<<nb, QK_K, 0, stream>>>(vx, y);
+}
+
+// Mat-vec for token generation. Each warp computes RPW rows and loads the activations once for all of them. Every lane
+// handles 8 of a block's 256 elements, so no lane idles: elements n*32 + lane (n < 5, from qs[lane]) and 160 + lane,
+// 192 + lane, 224 + lane (from qs[32..47] and qh), with coalesced reads of both the packed bytes and the activations.
+#define TQ1_0_MMV_WARPS 4
+template<int ncols_y, int rpw>
+static __global__ void mul_mat_vec_tq1_0(const char * __restrict__ vx, const float * __restrict__ y, float * __restrict__ dst,
+        const int nblocks, const int nrows, const int64_t row_bytes, const int64_t y_stride, const int64_t dst_stride) {
+    const int lane = threadIdx.x;
+    const int row0 = (blockIdx.x*TQ1_0_MMV_WARPS + threadIdx.y)*rpw;
+    if (row0 >= nrows) {
+        return;
+    }
+    // byte offsets inside the block (qs at 0..47, qh at 48..51) and trit indices for the three extra elements
+    const int  b1 = 32 + (lane & 15);
+    const int  n1 = lane >> 4;                                   // element 160 + lane
+    const int  n2 = 2 + (lane >> 4);                             // element 192 + lane
+    const bool hi = lane >= 16;
+    const int  b3 = hi ? 48 + ((lane - 16) & 3) : 32 + lane;     // element 224 + lane
+    const int  n3 = hi ? (lane - 16) >> 2 : 4;
+    const uint8_t m1 = n1 ? 3 : 1;                               // 3^n1, n1 in {0, 1}
+    const uint8_t m2 = n2 == 2 ? 9 : 27;                         // 3^n2, n2 in {2, 3}
+    const uint8_t m3 = n3 == 0 ? 1 : n3 == 1 ? 3 : n3 == 2 ? 9 : n3 == 3 ? 27 : 81;
+
+    float acc[rpw][ncols_y];
+#pragma unroll
+    for (int r = 0; r < rpw; ++r) {
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            acc[r][j] = 0.0f;
+        }
+    }
+#pragma unroll 4
+    for (int ib = 0; ib < nblocks; ++ib) {
+        const float * yb = y + (int64_t) ib*QK_K;
+        float yv[ncols_y][8];
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+#pragma unroll
+            for (int n = 0; n < 5; ++n) {
+                yv[j][n] = yb[j*y_stride + n*32 + lane];
+            }
+            yv[j][5] = yb[j*y_stride + 160 + lane];
+            yv[j][6] = yb[j*y_stride + 192 + lane];
+            yv[j][7] = yb[j*y_stride + 224 + lane];
+        }
+#pragma unroll
+        for (int r = 0; r < rpw; ++r) {
+            const int row = row0 + r;
+            if (row < nrows) {
+                const block_tq1_0 * xb = (const block_tq1_0 *) (vx + row*row_bytes) + ib;
+                const uint8_t * bytes = (const uint8_t *) xb;
+                const uint8_t q0 = bytes[lane];
+                const uint8_t q1 = bytes[b1];
+                const uint8_t q3 = bytes[b3];
+                float t[8];
+#pragma unroll
+                for (int n = 0; n < 5; ++n) {
+                    t[n] = (float) tq1_0_trit(q0, n);
+                }
+                t[5] = (float) tq1_0_trit_m(q1, m1);
+                t[6] = (float) tq1_0_trit_m(q1, m2);
+                t[7] = (float) tq1_0_trit_m(q3, m3);
+                const float d = __half2float(xb->d);
+#pragma unroll
+                for (int j = 0; j < ncols_y; ++j) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        s += t[e] * yv[j][e];
+                    }
+                    acc[r][j] += d * s;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < rpw; ++r) {
+#pragma unroll
+        for (int j = 0; j < ncols_y; ++j) {
+            float v = acc[r][j];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_xor_sync(0xffffffff, v, off, 32);
+            }
+            if (lane == 0 && row0 + r < nrows) {
+                dst[j*dst_stride + row0 + r] = v;
+            }
+        }
+    }
+}
+
+void ggml_cuda_mul_mat_vec_tq1_0(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    GGML_ASSERT(src0->type == GGML_TYPE_TQ1_0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->ne[0] % QK_K == 0);
+    const int64_t nrows   = src0->ne[1];
+    const int     ncols_y = src1->ne[1];
+    const int     nblocks = src0->ne[0] / QK_K;
+    const int64_t y_stride   = src1->nb[1] / sizeof(float);
+    const int64_t dst_stride = dst->nb[1] / sizeof(float);
+    const dim3 block(WARP_SIZE, TQ1_0_MMV_WARPS, 1);
+    const int rpw = ncols_y <= 4 ? 1 : 2;
+    const dim3 grid((nrows + TQ1_0_MMV_WARPS*rpw - 1) / (TQ1_0_MMV_WARPS*rpw), 1, 1);
+    cudaStream_t stream = ctx.stream();
+    const char * x = (const char *) src0->data;
+    const float * y = (const float *) src1->data;
+    float * d = (float *) dst->data;
+    switch (ncols_y) {
+#define TQ1_0_CASE(N) case N: if (N <= 4) { mul_mat_vec_tq1_0<N, 1><<<grid, block, 0, stream>>>(x, y, d, nblocks, nrows, src0->nb[1], y_stride, dst_stride); } \
+                              else        { mul_mat_vec_tq1_0<N, 2><<<grid, block, 0, stream>>>(x, y, d, nblocks, nrows, src0->nb[1], y_stride, dst_stride); } break;
+        TQ1_0_CASE(1) TQ1_0_CASE(2) TQ1_0_CASE(3) TQ1_0_CASE(4) TQ1_0_CASE(5) TQ1_0_CASE(6) TQ1_0_CASE(7) TQ1_0_CASE(8)
+#undef TQ1_0_CASE
+        default: GGML_ABORT("mul_mat_vec_tq1_0: at most 8 columns");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template<typename dst_t>
 static void dequantize_row_q2_K_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = k / QK_K;
@@ -509,6 +667,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_TQ1_0:
+            return dequantize_row_tq1_0_cuda;
         case GGML_TYPE_Q2_K:
             return dequantize_row_q2_K_cuda;
         case GGML_TYPE_Q3_K:
@@ -571,6 +731,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
                 return dequantize_block_q8_0_f16_cuda;
             }
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_TQ1_0:
+            return dequantize_row_tq1_0_cuda;
         case GGML_TYPE_Q2_K:
             return dequantize_row_q2_K_cuda;
         case GGML_TYPE_Q3_K:
@@ -630,6 +792,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_block_cont_cuda<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
             return dequantize_block_cont_cuda<QK8_0, QR8_0, dequantize_q8_0>;
+        case GGML_TYPE_TQ1_0:
+            return dequantize_row_tq1_0_cuda;
         case GGML_TYPE_Q2_K:
             return dequantize_row_q2_K_cuda;
         case GGML_TYPE_Q3_K:
