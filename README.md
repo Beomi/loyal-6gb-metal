@@ -2,6 +2,10 @@
 
 **English** · [한국어](README.ko.md)
 
+[![Intro video: how the ternary Metal engine works and how fast it is (2:44)](media/loyal-6gb-metal-intro.jpg)](media/loyal-6gb-metal-intro.mp4)
+
+▶ [Watch the 2:44 intro video](media/loyal-6gb-metal-intro.mp4) to see how the engine decodes ternary weights with bitwise operations and how it compares with llama.cpp on M1 Max and M4 Pro.
+
 This llama.cpp fork runs [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f) on Apple Silicon. The Metal backend loads TQ1_0 weights from the original GGUF and uses bitwise operations for single-token decoding.
 
 [Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...33d4a04) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [M4 Pro data](benchmarks/m4-pro.json) · [M1 Max data](benchmarks/m1-max.json)
