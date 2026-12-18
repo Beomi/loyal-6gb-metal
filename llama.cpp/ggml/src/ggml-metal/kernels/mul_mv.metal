@@ -3267,6 +3267,427 @@ kernel void kernel_mul_mv_nvfp4_f32(
     kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// A sixteen-value subblock fits three 16-bit words. The high bits hold its last three-bit value.
+kernel void kernel_q3_K_pack_weights(
+        device const block_q3_K * x,
+        device ushort * dst,
+        constant uint & count,
+        uint i [[thread_position_in_grid]]) {
+    const uint ib = i/16;
+    if (ib >= count) {
+        return;
+    }
+    const ushort l = i%16;
+    device const block_q3_K & b = x[ib];
+    const ushort s = ((b.scales[l%8] >> (4*(l/8))) & 15) | (((b.scales[8 + l%4] >> (2*(l/4))) & 3) << 4);
+    ((device char *) (dst + 48*count))[i] = (char) (int(s) - 32);
+    if (l == 0) {
+        ((device half *) (dst + 56*count))[ib] = b.d;
+    }
+
+    ushort codes[16];
+    FOR_UNROLL (short j = 0; j < 16; ++j) {
+        const ushort p = 16*l + j;
+        const ushort lo = (b.qs[32*(p/128) + p%32] >> (2*((p/32)%4))) & 3;
+        const ushort hi = (b.hmask[p%32] >> (p/32)) & 1;
+        codes[j] = lo | (hi << 2);
+    }
+    FOR_UNROLL (short part = 0; part < 3; ++part) {
+        ushort v = ((codes[15] >> part) & 1) << 15;
+        FOR_UNROLL (short j = 0; j < 5; ++j) {
+            v |= codes[5*part + j] << (3*j);
+        }
+        dst[i + part*16*count] = v;
+    }
+}
+
+kernel void kernel_mul_mv_packed_q3_K(
+        device const ushort * data,
+        device const float * y,
+        device float * out,
+        constant uint2 & shape,
+        uint group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short nr = 5;
+    const uint nb = shape.x;
+    const uint first = (group*2 + sg)*nr;
+    const uint count = shape.y*nb;
+    device const char * scales = (device const char *) (data + 48*count);
+    device const half * deltas = (device const half *) (data + 56*count);
+    const uint col = lane%16;
+    float sum[nr] = {};
+    for (uint ib = lane/16; ib < nb; ib += 2) {
+        device const float * yp = y + ib*256 + col*16;
+        float v[16];
+        float bias = 0.0f;
+        FOR_UNROLL (short j = 0; j < 16; ++j) {
+            v[j] = yp[j];
+            bias -= 4.0f*v[j];
+        }
+        FOR_UNROLL (short j = 0; j < 15; ++j) {
+            v[j] *= 1.0f/float(1u << (3*(j%5)));
+        }
+        FOR_UNROLL (short r = 0; r < nr; ++r) {
+            const uint bi = (first + r)*nb + ib;
+            const uint idx = bi*16 + col;
+            float acc = bias;
+            const float d = float(scales[idx])*float(deltas[bi]);
+            FOR_UNROLL (short part = 0; part < 3; ++part) {
+                const ushort val = data[idx + part*count*16];
+                FOR_UNROLL (short j = 0; j < 5; ++j) {
+                    acc += float(val & (7u << (3*j)))*v[5*part + j];
+                }
+                acc += float(val & 32768u)*(v[15]*float(1u << part)*(1.0f/32768));
+            }
+            sum[r] += acc*d;
+        }
+    }
+    FOR_UNROLL (short r = 0; r < nr; ++r) {
+        const float total = simd_sum(sum[r]);
+        if (lane == 0) {
+            out[first + r] = total;
+        }
+    }
+}
+
+// Pack four trits in seven bit planes. Each byte lane describes eight independent quartets.
+// The fourth sign fits in a spare sign bit of a zero trit. Reserve the empty mask for
+// four nonzero trits ending in -1, and the unused (mask=1, signs=2) code for all zeros.
+kernel void kernel_tq1_pack_weights(
+        device const block_tq1_0 * x,
+        device uint * masks,
+        constant uint & count,
+        uint i [[thread_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint ib = i/256;
+    if (ib >= count) {
+        return;
+    }
+    const ushort r = i%256;
+    device const block_tq1_0 & b = x[ib];
+    constexpr uint pow3[5] = {1, 3, 9, 27, 81};
+    const int t = r < 160 ? tq1_0_trit(b.qs[lane], pow3[r/32]) :
+                  r < 240 ? tq1_0_trit(b.qs[32 + r%16], pow3[(r - 160)/16]) :
+                            tq1_0_trit(b.qh[r%4], pow3[(r - 240)/4]);
+    const uint nz = (uint) simd_vote::vote_t(simd_ballot(t != 0));
+    const uint neg = (uint) simd_vote::vote_t(simd_ballot(t < 0));
+    if (lane == 0) {
+        const uint nz0 = nz & 255;
+        const uint nz1 = (nz >> 8) & 255;
+        const uint nz2 = (nz >> 16) & 255;
+        const uint last = neg >> 24;
+        const uint empty = ~(nz0 | nz1 | nz2 | (nz >> 24)) & 255;
+        const uint full = nz0 & nz1 & nz2 & last;
+        const uint s = (neg & 0xffffff) | (last & ~nz0) | ((last & nz0 & ~nz1) << 8) |
+                       ((last & nz0 & nz1 & ~nz2) << 16) | (empty << 8);
+        masks[i/32] = (nz & ~(full*0x01010101u)) | empty;
+        ((device ushort *) (masks + 8*count))[i/32] = (ushort) s;
+        ((device uchar  *) (masks + 12*count))[i/32] = (uchar) (s >> 16);
+        if (r == 0) {
+            ((device half *) (masks + 14*count))[ib] = b.d;
+        }
+    }
+}
+
+struct tq1_bits {
+    uint plane[8][8];
+    float d;
+};
+
+// Use the same 256-value range and symmetric int8 rounding as the CPU Q8_K dot product.
+inline void tq1_write_bits(
+        float value,
+        threadgroup float * mx,
+        device tq1_bits * bits,
+        uint ib,
+        ushort tid,
+        ushort lane,
+        ushort sg) {
+    const float local = simd_max(fabs(value));
+    if (lane == 0) {
+        mx[sg] = local;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float d = simd_max(mx[lane%8]);
+    const float scale = d != 0.0f ? 127.0f/d : 0.0f;
+    const uint q = as_type<uint>((int) rint(value*scale));
+    FOR_UNROLL (short j = 0; j < 8; ++j) {
+        const uint mask = (uint) simd_vote::vote_t(simd_ballot((q & (1u << j)) != 0));
+        if (lane == j) {
+            bits[ib].plane[sg][j] = mask;
+        }
+    }
+    if (tid == 0) {
+        bits[ib].d = d != 0.0f ? 1.0f/scale : 0.0f;
+    }
+}
+
+
+kernel void kernel_tq1_encode_q8(
+        device const float * x,
+        device tq1_bits * bits,
+        uint ib [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float mx[8];
+    tq1_write_bits(x[ib*256 + tid], mx, bits, ib, tid, lane, sg);
+}
+
+kernel void kernel_tq1_mul_encode_q8(
+        device const float * x,
+        device const float * factors,
+        device float * out,
+        device tq1_bits * bits,
+        uint2 group [[threadgroup_position_in_grid]],
+        uint2 groups [[threadgroups_per_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float mx[8];
+    const uint ib = group.y*groups.x + group.x;
+    const float v = x[256*ib + tid]*factors[256*group.x + tid];
+    out[256*ib + tid] = v;
+    tq1_write_bits(v, mx, bits, ib, tid, lane, sg);
+}
+
+// Qwen 5120-wide decode: compute the common RMS in each 1024-value Hadamard tile.
+kernel void kernel_tq1_rms_fwht_q8(
+        device const float4 * x,
+        device const float4 * gain,
+        device const float * signs,
+        device float * normalized,
+        device float * raw,
+        device float * dst,
+        device tq1_bits * bits,
+        constant float & eps,
+        uint group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tile[1024];
+    threadgroup float partial[32];
+    threadgroup float mx[32];
+
+    // Match rms_norm_mul_f32_4's float4 multiply and reduction order.
+    const uint idx = group*1024 + tid;
+    float sum = 0.0f;
+    for (uint i = tid; i < 1280; i += 1024) {
+        sum += dot(x[i], x[i]);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        partial[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = 1.0f/sqrt(simd_sum(partial[lane])/5120.0f + eps);
+    const float4 z = (x[idx/4]*scale)*gain[idx/4];
+    normalized[idx] = z[idx%4];
+    float v = z[idx%4]*(1.0f/32.0f);
+
+    // First five butterfly steps within a SIMD group, then transpose in threadgroup
+    // memory so that the remaining five steps can use the same shuffle pattern.
+    FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
+        const float w = simd_shuffle_xor(v, i);
+        v = (lane & i) ? w - v : w + v;
+    }
+    tile[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ushort p = lane*32 + sg;
+    v = tile[p];
+    FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
+        const float w = simd_shuffle_xor(v, i);
+        v = (lane & i) ? w - v : w + v;
+    }
+    tile[p] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = tile[tid];
+    if (raw != dst) {
+        raw[idx] = v;
+    }
+    v *= signs[idx];
+    dst[idx] = v;
+    tq1_write_bits(v, mx + (sg/8)*8, bits, idx/256, tid%256, lane, sg%8);
+}
+
+template<short nc, short nr, bool add = false>
+kernel void kernel_mul_mv_tq1_popcount(
+        device const uint * masks,
+        device const tq1_bits * bits,
+        device float * out,
+        constant uint2 & shape,
+        device const float * residual,
+        uint group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint nb = shape.x;
+    const uint row = (group*2 + sg)*nr;
+    const uint l = lane%8;
+    const uint count = shape.y*nb;
+    device const ushort * lo = (device const ushort *) (masks + count*8);
+    device const uchar * hi = (device const uchar *) (masks + count*12);
+    device const half * scales = (device const half *) (masks + count*14);
+    float sums[nc][nr] = {};
+
+    for (uint ib = lane/8; ib < nb; ib += 4) {
+        uint2 w[nr];
+        float d[nr];
+        FOR_UNROLL (short r = 0; r < nr; ++r) {
+            const uint block = (row + r)*nb + ib;
+            const uint idx = block*8 + l;
+            const uint raw = masks[idx];
+            const uint s = uint(lo[idx]) | (uint(hi[idx]) << 16);
+            const uint nz = raw | (raw >> 16);
+            const uint full = ~(nz | (nz >> 8)) & 255;
+            const uint spare = s & ~raw;
+            const uint high = spare | (spare >> 8) | (spare >> 16);
+            const uint clear = high & ~(raw >> 24) & ~full & 255;
+            w[r].x = (raw | (full*0x01010101u)) & ~clear;
+            w[r].y = (s | ((high | full) << 24)) & w[r].x;
+            d[r] = float(scales[block]);
+        }
+        FOR_UNROLL (short col = 0; col < nc; ++col) {
+            device const tq1_bits & act = bits[col*nb + ib];
+            uint planes[8];
+            FOR_UNROLL (short j = 0; j < 8; ++j) {
+                planes[j] = act.plane[l][j];
+            }
+            FOR_UNROLL (short r = 0; r < nr; ++r) {
+                // For -1 weights the inverted int8 bits represent -x - 1.
+                int dot = (int) popcount(w[r].y);
+                FOR_UNROLL (short j = 0; j < 8; ++j) {
+                    dot += (int) popcount((planes[j] ^ w[r].y) & w[r].x)*(j == 7 ? -128 : (1 << j));
+                }
+                sums[col][r] += float(dot)*(d[r]*act.d);
+            }
+        }
+    }
+    FOR_UNROLL (short col = 0; col < nc; ++col) {
+        FOR_UNROLL (short r = 0; r < nr; ++r) {
+            const float value = simd_sum(sums[col][r]);
+            if (lane == 0) {
+                const uint pos = col*shape.y + row + r;
+                out[pos] = add ? value + residual[pos] : value;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_tq1_popcount<1, 2>) kernel_tq1_bits_t;
+template [[host_name("kernel_mul_mv_tq1_popcount_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7, 2>;
+template [[host_name("kernel_mul_mv_tq1_popcount_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8, 2>;
+
+template [[host_name("kernel_mul_mv_tq1_popcount_add_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_5")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<5, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7, 2, true>;
+template [[host_name("kernel_mul_mv_tq1_popcount_add_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8, 2, true>;
+
+template<int nr0, typename args_t>
+void kernel_mul_mv_tq1_0_f32_impl(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    const short NSG = FC_mul_mv_nsg;
+    const int nb = args.ne00/QK_K;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+    const int first_row = (tgpig.x*NSG + sgitg)*nr0;
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+    const uint64_t offset1 = r1*args.nb11 + i12*args.nb12 + i13*args.nb13;
+    device const float * y = (device const float *) (src1 + offset1);
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    device const block_tq1_0 * x[nr0];
+    const uint64_t batch_offset = (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    FOR_UNROLL (short row = 0; row < nr0; ++row) {
+        const int r = min(first_row + row, args.ne01 - 1);
+        x[row] = (device const block_tq1_0 *) (src0 + batch_offset + r*args.nb01);
+    }
+
+    // The FP32 path needs no extra weight buffer. Each lane handles three full bytes and one tail trit.
+    constexpr float pow3[5] = { 3.0f, 9.0f, 27.0f, 81.0f, 243.0f };
+    const short l = tiisg % 16;
+    const uint tail_mul = l < 4 ? 1 : l < 8 ? 3 : l < 12 ? 9 : 27;
+    float sum[nr0] = {0.0f};
+
+    for (int ib = tiisg/16; ib < nb; ib += N_SIMDWIDTH/16) {
+        device const float * yp = y + ib*QK_K + l;
+        float v[16];
+        FOR_UNROLL (short j = 0; j < 16; ++j) {
+            v[j] = yp[16*j];
+        }
+
+        // For successive quotients f[j] = floor(q*3^j/256), trit j is f[j+1] - 3*f[j] - 1.
+        // Fold the second term and the constant into the activations shared across the rows.
+        float bias = 0.0f;
+        FOR_UNROLL (short j = 0; j < 15; ++j) {
+            bias -= v[j];
+        }
+        FOR_UNROLL (short j = 0; j < 8; ++j) {
+            v[j] -= 3.0f*v[j + 2];
+        }
+        FOR_UNROLL (short j = 10; j < 14; ++j) {
+            v[j] -= 3.0f*v[j + 1];
+        }
+
+        FOR_UNROLL (short row = 0; row < nr0; ++row) {
+            device const block_tq1_0 & xb = x[row][ib];
+            const float b0 = xb.qs[l];
+            const float b1 = xb.qs[16 + l];
+            const float b2 = xb.qs[32 + l];
+            float s = bias;
+            FOR_UNROLL (short j = 0; j < 5; ++j) {
+                const float a = pow3[j]*(1.0f/256.0f);
+                s += v[2*j]*floor(b0*a);
+                s += v[2*j + 1]*floor(b1*a);
+                s += v[10 + j]*floor(b2*a);
+            }
+            s += v[15]*tq1_0_trit(xb.qh[l%4], tail_mul);
+            sum[row] += float(xb.d)*s;
+        }
+    }
+
+    FOR_UNROLL (short row = 0; row < nr0; ++row) {
+        const float total = simd_sum(sum[row]);
+        if (tiisg == 0 && first_row + row < args.ne01) {
+            dst_f32[first_row + row] = total;
+        }
+    }
+}
+
+[[host_name("kernel_mul_mv_tq1_0_f32")]]
+kernel void kernel_mul_mv_tq1_0_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    kernel_mul_mv_tq1_0_f32_impl<N_R0_TQ1_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
 template<int nr0, typename args_t>
 void kernel_mul_mv_tq2_0_f32_impl(
         args_t args,
@@ -3549,4 +3970,5 @@ template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_s_f32_disp<ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
+template [[host_name("kernel_mul_mv_id_tq1_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq1_0_f32_impl  <N_R0_TQ1_0>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;

@@ -234,6 +234,41 @@ void quantize_iq4_nl(device const float * src, device block_iq4_nl & dst) {
     dst.d = sumq2 > 0 ? sumqx/sumq2 : d;
 }
 
+// The last four bytes store four trits and a trailing zero.
+template<short stride, short count, typename T>
+inline uchar tq1_0_pack(device const T * src, float id) {
+#pragma METAL fp math_mode(safe)
+    int q = 0;
+    FOR_UNROLL (short k = 0; k < count; ++k) {
+        q = 3*q + (int) round(float(src[k*stride])*id) + 1;
+    }
+    if (count == 4) {
+        q *= 3;
+    }
+    return (uchar) ((q*256 + 242)/243);
+}
+
+template<typename T>
+void quantize_tq1_0(device const T * src, device block_tq1_0 & dst) {
+#pragma METAL fp math_mode(safe)
+    float d = 0.0f;
+    for (int i = 0; i < QK_K; ++i) {
+        d = max(d, fabs(float(src[i])));
+    }
+    dst.d = (half) d;
+    const float id = d ? 1.0f/d : 0.0f;
+
+    for (short j = 0; j < 32; ++j) {
+        dst.qs[j] = tq1_0_pack<32, 5>(src + j, id);
+    }
+    for (short j = 0; j < 16; ++j) {
+        dst.qs[32 + j] = tq1_0_pack<16, 5>(src + 160 + j, id);
+    }
+    for (short j = 0; j < 4; ++j) {
+        dst.qh[j] = tq1_0_pack<4, 4>(src + 240 + j, id);
+    }
+}
+
 void quantize_tq2_0(device const float * src, device block_tq2_0 & dst) {
 #pragma METAL fp math_mode(safe)
     float amax = 0.0f; // absolute max

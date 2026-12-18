@@ -831,6 +831,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 //
 
 struct ggml_metal_encoder {
+    id<MTLCommandBuffer> cb;
+    id<MTLBuffer> tq1_scratch;
     id<MTLComputeCommandEncoder> obj;
 };
 
@@ -839,6 +841,7 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
+    res->cb = cmd_buf;
     if (concurrent) {
         res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
     } else {
@@ -847,6 +850,25 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
 
     [res->obj retain];
 
+    return res;
+}
+
+struct ggml_metal_buffer_id ggml_metal_encoder_tq1_scratch(ggml_metal_encoder_t enc, size_t size) {
+    struct ggml_metal_buffer_id res = { nil, 0 };
+    if (enc->tq1_scratch.length < size) {
+        const size_t capacity = size < 65536 ? 65536 : size;
+        id<MTLBuffer> temp = [enc->cb.device newBufferWithLength:capacity options:MTLResourceStorageModePrivate];
+        if (!temp) {
+            return res;
+        }
+        // The graph uses command buffers with unretained references.
+        [enc->cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            GGML_UNUSED(cb);
+            [temp release];
+        }];
+        enc->tq1_scratch = temp;
+    }
+    res.metal = enc->tq1_scratch;
     return res;
 }
 
@@ -1531,8 +1553,12 @@ static bool ggml_metal_supports_mul_mat_op(
         bool src0_f16_has_mv,
         bool mm_path) {
     if (!has_simdgroup_reduction ||
-        op->src[0]->type == GGML_TYPE_F8_E4M3 ||
-        op->src[0]->type == GGML_TYPE_TQ1_0) {
+        op->src[0]->type == GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+
+    if (op->src[0]->type == GGML_TYPE_TQ1_0 &&
+            (op->type != GGML_TYPE_F32 || (op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16))) {
         return false;
     }
 
@@ -1941,6 +1967,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_DUP:
         case GGML_OP_CONT:
             {
+                if (op->type == GGML_TYPE_TQ1_0) {
+                    const enum ggml_type src = op->src[0]->type;
+                    return op->op != GGML_OP_SET && ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op) &&
+                           (src == GGML_TYPE_F32 || src == GGML_TYPE_F16 || src == GGML_TYPE_BF16 || src == GGML_TYPE_TQ1_0);
+                }
                 switch (op->src[0]->type) {
                     case GGML_TYPE_F32:
                         switch (op->type) {
@@ -1984,6 +2015,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_TQ1_0:
                     case GGML_TYPE_TQ2_0:
                     case GGML_TYPE_NVFP4:
                         switch (op->type) {
@@ -2000,10 +2032,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 };
             }
         case GGML_OP_GET_ROWS:
-            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_F8_E4M3;
+            return op->src[0]->type != GGML_TYPE_F8_E4M3;
         case GGML_OP_SET_ROWS:
             {
+                if (op->type == GGML_TYPE_TQ1_0) {
+                    const enum ggml_type src = op->src[0]->type;
+                    return ggml_is_contiguous_rows(op->src[0]) && ggml_is_contiguous_rows(op) &&
+                           (src == GGML_TYPE_F32 || src == GGML_TYPE_F16 || src == GGML_TYPE_BF16);
+                }
                 if (op->src[0]->type == GGML_TYPE_F16) {
                     return op->type == GGML_TYPE_F16;
                 }
@@ -2065,6 +2101,10 @@ struct ggml_metal_buffer_wrapper {
 };
 
 struct ggml_metal_buffer {
+    NSMutableDictionary * decode_cache;
+    id<MTLCommandQueue> decode_queue;
+    bool decode_full;
+
     void * all_data;
     size_t all_size;
 
@@ -2342,6 +2382,96 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     return res;
 }
 
+// Only cache immutable mmap weights. Their Metal buffer owns the packed copies.
+struct ggml_metal_buffer_id ggml_metal_buffer_decode_weights(ggml_metal_buffer_t buf, const struct ggml_tensor * t) {
+    struct ggml_metal_buffer_id res = { nil, 0 };
+    if (buf->owned || !buf->is_shared || !buf->n_buffers || (t->type != GGML_TYPE_TQ1_0 && t->type != GGML_TYPE_Q3_K)) {
+        return res;
+    }
+
+    @autoreleasepool {
+        @synchronized (buf->buffers[0].metal) {
+            const uint32_t blocks = (uint32_t) (ggml_nelements(t)/256);
+            // TQ1_0: 64 seven-bit quartets. Q3_K: 96 code bytes and 16 signed scales. Both keep the FP16 delta.
+            const bool head = t->type == GGML_TYPE_Q3_K;
+            const size_t size = (size_t) blocks*((head ? 112 : 56) + sizeof(ggml_fp16_t));
+            NSNumber * key = @((uintptr_t) t->data);
+            id<MTLBuffer> mem = buf->decode_cache[key];
+            if (mem) {
+                if (mem.length == size) {
+                    res.metal = mem;
+                }
+                return res;
+            }
+            if (buf->decode_full) {
+                return res;
+            }
+
+            id<MTLDevice> dev = buf->dev->mtl_device;
+            const size_t budget = dev.recommendedMaxWorkingSetSize;
+            if (size > dev.maxBufferLength || (budget && (size > budget || dev.currentAllocatedSize > budget - size))) {
+                GGML_LOG_WARN("%s: no room for a decode buffer, using packed weights directly\n", __func__);
+                buf->decode_full = true;
+                return res;
+            }
+            const struct ggml_metal_buffer_id src = ggml_metal_buffer_get_id(buf, t);
+            if (!src.metal) {
+                return res;
+            }
+
+            // The graph command buffer may already be enqueued. Pack on a separate queue to avoid waiting for it.
+            if (!buf->decode_cache) {
+                buf->decode_cache = [[NSMutableDictionary alloc] init];
+                buf->decode_queue = [dev newCommandQueue];
+            }
+            const char * name = head ? "kernel_q3_K_pack_weights" : "kernel_tq1_pack_weights";
+            struct ggml_metal_pipeline_with_params p = ggml_metal_library_compile_pipeline(
+                ggml_metal_device_get_library(buf->dev), name, name, NULL);
+            if (!p.pipeline || !buf->decode_queue || !buf->decode_cache || p.pipeline->obj.maxTotalThreadsPerThreadgroup < 256) {
+                buf->decode_full = true;
+                return res;
+            }
+            mem = [dev newBufferWithLength:size options:MTLResourceStorageModePrivate];
+            if (!mem) {
+                buf->decode_full = true;
+                return res;
+            }
+
+            id<MTLCommandBuffer> cb = [buf->decode_queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:p.pipeline->obj];
+            [enc setBuffer:src.metal offset:src.offs atIndex:0];
+            [enc setBuffer:mem offset:0 atIndex:1];
+            [enc setBytes:&blocks length:sizeof(blocks) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(head ? (blocks + 15)/16 : blocks, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (!enc || cb.status != MTLCommandBufferStatusCompleted) {
+                GGML_LOG_WARN("%s: could not pack decode weights: %s\n", __func__, cb.error.localizedDescription.UTF8String);
+                [mem release];
+                buf->decode_full = true;
+                return res;
+            }
+            buf->decode_cache[key] = mem;
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+            if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+                [buf->rset addAllocation:mem];
+                [buf->rset commit];
+            }
+#endif
+            if (head) {
+                GGML_LOG_INFO("%s: packed Q3_K projection for Metal decode\n", __func__);
+            } else if (buf->decode_cache.count == 1) {
+                GGML_LOG_INFO("%s: using Metal TQ1_0 bit masks with Q8_K activations\n", __func__);
+            }
+            res.metal = mem;
+            [mem release];
+        }
+    }
+    return res;
+}
+
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
@@ -2351,6 +2481,8 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
         }
 
         ggml_metal_buffer_rset_free(buf);
+        [buf->decode_cache release];
+        [buf->decode_queue release];
     }
 
     if (buf->is_shared && buf->owned) {

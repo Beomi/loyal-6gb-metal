@@ -758,6 +758,28 @@ void dequantize_iq4_xs(device const block_iq4_xs * xb, short il, thread type4x4 
     }
 }
 
+// TQ1_0 stores five base-3 digits per byte, except the last four bytes.
+inline int tq1_0_trit(uint8_t q, uint mul) {
+    return int((((uint(q)*mul) & 255u)*3u) >> 8u) - 1;
+}
+
+template <typename type4x4>
+void dequantize_tq1_0(device const block_tq1_0 * xb, short il, thread type4x4 & reg) {
+    constexpr ushort pow3[5] = { 1, 3, 9, 27, 81 };
+    const short offset = il < 10 ? 16*(il%2) : (il < 15 ? 32 : 48);
+    const ushort mul = pow3[il < 10 ? il/2 : min(short(4), short(il - 10))];
+    device const packed_uchar4 * qs = (device const packed_uchar4 *) ((device const uchar *) xb + offset);
+    const half4 d = half4(xb->d);
+    half4x4 rows;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        const uchar4 bytes = qs[il == 15 ? 0 : j];
+        const ushort factor = il == 15 ? pow3[j] : mul;
+        const uchar4 q = uchar4(ushort4(bytes)*factor);
+        rows[j] = select(select(-d, half4(0.0h), q >= uchar(86)), d, q >= uchar(171));
+    }
+    reg = (type4x4) rows;
+}
+
 template <typename type4x4>
 void dequantize_tq2_0(device const block_tq2_0 * xb, short il, thread type4x4 & reg) {
     device const uint8_t * qs = xb->qs;
