@@ -1,0 +1,344 @@
+{
+  "date": "2026-12-19",
+  "engine_commit": "f34be9825656cc1260b14302ba69cc059c0c9e4a",
+  "provenance": "Measured before the engine commit, using the same source and a local Release build based on 5bcba37a45100aa1fa5e4ab11ad1a0c579dde0e4.",
+  "device": "Apple M1 Max, 32 GPU cores, 64 GiB",
+  "model": "LoyalAI/loyal-6gb",
+  "model_revision": "0508997ee518ecf7372cddf59200c83a694ab27f",
+  "model_sha256": "fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079",
+  "settings": {
+    "metal": {
+      "GGML_METAL_TQ1_POPCOUNT": "1",
+      "GGML_METAL_TQ1_VERIFY": "1",
+      "GGML_METAL_TQ1_BIT_PREFILL": "1",
+      "GGML_METAL_TQ1_PREFILL": "1",
+      "GGML_METAL_TQ1_LUT_BALANCE": "1",
+      "GGML_METAL_TQ1_LUT_CACHE": "1",
+      "GGML_METAL_TQ1_BIT_LUT": "1",
+      "GGML_METAL_TQ1_BIT_ORDERED": "0"
+    },
+    "gpu_layers": 99,
+    "threads": 8,
+    "ubatch": 512,
+    "flash_attention": true,
+    "kv_type": "f16",
+    "sequences": 1,
+    "speculative": false
+  },
+  "thermal": {
+    "criterion": "NSProcessInfo.thermalState == 0 (nominal) before, during and after each process. Reject on any thermalStateDidChange notification. Poll with 50 ms requested delay. Independently check GPU monitor thermal samples.",
+    "timed_processes": 20,
+    "trace_only_processes": 2,
+    "timed_state_samples": 3307,
+    "all_state_samples": 3597,
+    "gpu_monitor_samples": 383,
+    "states": [
+      0
+    ],
+    "notices": 0,
+    "max_actual_poll_gap_seconds": 0.13231587409973145,
+    "excluded_runs": 0,
+    "clock_note": "The mean busy GPU clock covers the full process, including warmup. Samples required at least 92% GPU activity. All processes with nominal thermal state were retained."
+  },
+  "cases": {
+    "PP1024": "Uncached source code, full dispatch tracing, warm 256 unrelated tokens and clear, batch and context 1024, n_rs_seq=31. Includes final GPU sync and logits access.",
+    "TG128": "llama-bench, 1 warmup token, 128 single random-token passes from depth 0. No sampler.",
+    "pair": "No tracing. Same code and empty cache setup as PP1024, context 1280. Keep KV and recurrent state. Count 128 greedy argmax steps including first decode initialization and all 128 synchronized one-token forwards. Times omit loading, tokenization, validation and disk writes.",
+    "PP512": "llama-bench, full 512-token warmup, KV cleared for synthetic timed 512-token prompt.",
+    "audit-1": "Separate trace of 1 warmup token and 8 single steps under TG128 settings, excluded from timing statistics.",
+    "trace-1": "Separate full paired run with dispatch trace, excluded from timing statistics."
+  },
+  "commands": {
+    "PP1024": "python3 validation/bench-prefill.py OUTPUT --bits --tokens 1024 --batch 1024 --ubatch 512 --warmup 256 --runs 5",
+    "PP512": "./llama.cpp/build/bin/llama-bench -m model/loyal-6gb.gguf -ngl 99 -fa on -t 8 -ub 512 -p 512 -n 0 -r 1 -o json",
+    "TG128": "./llama.cpp/build/bin/llama-bench -m model/loyal-6gb.gguf -ngl 99 -fa on -t 8 -ub 512 -p 0 -n 128 -r 1 -o json",
+    "notes": "Set settings.metal in the environment. Run each llama-bench command in five fresh processes. A local extension of bench-prefill.cpp measured paired inference. Thermal monitoring was external to these commands."
+  },
+  "validation": {
+    "input_tokens_hash": "8f4893d7999eee86",
+    "corpus_sha256": "1cbb5317960291a54d14712a92772144c768d73d5fa0e769ca5c84c2ed30a024",
+    "prefill_logits_sha256": "c8f2e001671a9bec079cadb270e70628ae226f677b2b53857559f044e0ef3ffc",
+    "greedy_ids_identical": true,
+    "paired_final_logits_identical": true,
+    "greedy_final_logits_sha256": "99b6def400148a40882e9a4e098f8d699d4eb4976b90c11ce18ad027aa58a993",
+    "lut4_balanced_dispatches_per_PP1024": 794,
+    "popcount_dispatches_per_decode_step": 400,
+    "matrix_kernel_dispatch_in_audited_paths": false
+  },
+  "stats": {
+    "PP1024": {
+      "n": 5,
+      "tps": {
+        "min": 249.996582,
+        "median": 252.937728,
+        "mean": 252.473963,
+        "max": 253.357006,
+        "stdev": 1.398085
+      },
+      "seconds": {
+        "min": 4.041728,
+        "median": 4.048427,
+        "mean": 4.055964,
+        "max": 4.096056,
+        "stdev": 0.02262
+      }
+    },
+    "TG128": {
+      "n": 5,
+      "tps": {
+        "min": 43.37871,
+        "median": 43.951272,
+        "mean": 43.831928,
+        "max": 44.089033,
+        "stdev": 0.279578
+      },
+      "seconds": {
+        "min": 2.903216,
+        "median": 2.912316,
+        "mean": 2.920341,
+        "max": 2.950756,
+        "stdev": 0.018725
+      }
+    },
+    "paired_prefill": {
+      "n": 5,
+      "tps": {
+        "min": 239.788749,
+        "median": 244.305913,
+        "mean": 244.901611,
+        "max": 253.065847,
+        "stdev": 5.370908
+      },
+      "seconds": {
+        "min": 4.046378,
+        "median": 4.191466,
+        "mean": 4.182862,
+        "max": 4.270426,
+        "stdev": 0.090692
+      }
+    },
+    "paired_decode": {
+      "n": 5,
+      "tps": {
+        "min": 34.558242,
+        "median": 34.889109,
+        "mean": 35.421838,
+        "max": 37.410154,
+        "stdev": 1.149097
+      },
+      "seconds": {
+        "min": 3.421531,
+        "median": 3.668767,
+        "mean": 3.616527,
+        "max": 3.703892,
+        "stdev": 0.11319
+      }
+    },
+    "PP512": {
+      "n": 5,
+      "tps": {
+        "min": 231.19394,
+        "median": 237.392242,
+        "mean": 241.526852,
+        "max": 255.262043,
+        "stdev": 9.617147
+      },
+      "seconds": {
+        "min": 2.005782,
+        "median": 2.156768,
+        "mean": 2.122497,
+        "max": 2.214591,
+        "stdev": 0.083226
+      }
+    },
+    "paired_sum_seconds": {
+      "min": 7.467909,
+      "median": 7.861466,
+      "mean": 7.799389,
+      "max": 7.960383,
+      "stdev": 0.200114
+    }
+  },
+  "runs": {
+    "PP1024-1": {
+      "state_samples": 228,
+      "mean_busy_gpu_mhz": 1296.0,
+      "PP1024": {
+        "seconds": 4.049262,
+        "tokens_per_second": 252.885619
+      }
+    },
+    "PP1024-2": {
+      "state_samples": 221,
+      "mean_busy_gpu_mhz": 1291.1,
+      "PP1024": {
+        "seconds": 4.044348,
+        "tokens_per_second": 253.19288
+      }
+    },
+    "PP1024-3": {
+      "state_samples": 196,
+      "mean_busy_gpu_mhz": 1286.8,
+      "PP1024": {
+        "seconds": 4.041728,
+        "tokens_per_second": 253.357006
+      }
+    },
+    "PP1024-4": {
+      "state_samples": 222,
+      "mean_busy_gpu_mhz": 1286.1,
+      "PP1024": {
+        "seconds": 4.096056,
+        "tokens_per_second": 249.996582
+      }
+    },
+    "PP1024-5": {
+      "state_samples": 196,
+      "mean_busy_gpu_mhz": 1287.7,
+      "PP1024": {
+        "seconds": 4.048427,
+        "tokens_per_second": 252.937728
+      }
+    },
+    "TG128-1": {
+      "state_samples": 139,
+      "mean_busy_gpu_mhz": 1296.0,
+      "TG128": {
+        "seconds": 2.912316167,
+        "tokens_per_second": 43.951271998003506
+      }
+    },
+    "TG128-2": {
+      "state_samples": 130,
+      "mean_busy_gpu_mhz": 1296.0,
+      "TG128": {
+        "seconds": 2.924987583,
+        "tokens_per_second": 43.760869531185286
+      }
+    },
+    "TG128-3": {
+      "state_samples": 128,
+      "mean_busy_gpu_mhz": 1296.0,
+      "TG128": {
+        "seconds": 2.9104300000000003,
+        "tokens_per_second": 43.97975556876475
+      }
+    },
+    "TG128-4": {
+      "state_samples": 77,
+      "mean_busy_gpu_mhz": 1272.3,
+      "TG128": {
+        "seconds": 2.95075625,
+        "tokens_per_second": 43.37871011880429
+      }
+    },
+    "TG128-5": {
+      "state_samples": 129,
+      "mean_busy_gpu_mhz": 1296.0,
+      "TG128": {
+        "seconds": 2.903216291,
+        "tokens_per_second": 44.089033392655345
+      }
+    },
+    "pair-1": {
+      "state_samples": 297,
+      "mean_busy_gpu_mhz": 1246.9,
+      "paired_prefill": {
+        "seconds": 4.046378,
+        "tokens_per_second": 253.065847
+      },
+      "paired_decode": {
+        "seconds": 3.421531,
+        "tokens_per_second": 37.410154
+      }
+    },
+    "pair-2": {
+      "state_samples": 190,
+      "mean_busy_gpu_mhz": 1143.7,
+      "paired_prefill": {
+        "seconds": 4.149549,
+        "tokens_per_second": 246.773811
+      },
+      "paired_decode": {
+        "seconds": 3.618446,
+        "tokens_per_second": 35.374302
+      }
+    },
+    "pair-3": {
+      "state_samples": 195,
+      "mean_busy_gpu_mhz": 1134.1,
+      "paired_prefill": {
+        "seconds": 4.270426,
+        "tokens_per_second": 239.788749
+      },
+      "paired_decode": {
+        "seconds": 3.668766667,
+        "tokens_per_second": 34.889109
+      }
+    },
+    "pair-4": {
+      "state_samples": 194,
+      "mean_busy_gpu_mhz": 1131.5,
+      "paired_prefill": {
+        "seconds": 4.191466,
+        "tokens_per_second": 244.305913
+      },
+      "paired_decode": {
+        "seconds": 3.670000375,
+        "tokens_per_second": 34.877381
+      }
+    },
+    "pair-5": {
+      "state_samples": 192,
+      "mean_busy_gpu_mhz": 1112.7,
+      "paired_prefill": {
+        "seconds": 4.256491,
+        "tokens_per_second": 240.573733
+      },
+      "paired_decode": {
+        "seconds": 3.703892083,
+        "tokens_per_second": 34.558242
+      }
+    },
+    "PP512-1": {
+      "state_samples": 177,
+      "mean_busy_gpu_mhz": 1296.0,
+      "PP512": {
+        "seconds": 2.005781958,
+        "tokens_per_second": 255.26204279478318
+      }
+    },
+    "PP512-2": {
+      "state_samples": 97,
+      "mean_busy_gpu_mhz": 1280.8,
+      "PP512": {
+        "seconds": 2.07086625,
+        "tokens_per_second": 247.23953080021465
+      }
+    },
+    "PP512-3": {
+      "state_samples": 99,
+      "mean_busy_gpu_mhz": 1258.5,
+      "PP512": {
+        "seconds": 2.1644792500000003,
+        "tokens_per_second": 236.54650419956667
+      }
+    },
+    "PP512-4": {
+      "state_samples": 99,
+      "mean_busy_gpu_mhz": 1256.2,
+      "PP512": {
+        "seconds": 2.156768042,
+        "tokens_per_second": 237.39224155288184
+      }
+    },
+    "PP512-5": {
+      "state_samples": 101,
+      "mean_busy_gpu_mhz": 1244.5,
+      "PP512": {
+        "seconds": 2.214590917,
+        "tokens_per_second": 231.19394018538728
+      }
+    }
+  }
+}

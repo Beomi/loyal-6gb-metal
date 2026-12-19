@@ -1,0 +1,196 @@
+{
+  "date": "2026-12-18",
+  "device": "Apple M1 Max",
+  "gpu_cores": 32,
+  "unified_memory_gib": 64,
+  "model": "LoyalAI/loyal-6gb/loyal-6gb.gguf",
+  "model_sha256": "fd6c4ab8bad7bd626b70c14fe139818b2501c54ced96130672afc01aed8ec079",
+  "reference_commit": "5bcba37a45100aa1fa5e4ab11ad1a0c579dde0e4",
+  "benchmark": "validation/bench-prefill.py",
+  "input": "First 4096 tokens of the sorted top-level llama.cpp/src .cpp and .h files, joined by one newline. Tokenization adds no special tokens.",
+  "corpus_sha256": "1624e2c4ac2e81ebee8ff53e6cbea2e5f2eb372a4fe4be2d4e3b0599e178c319",
+  "token_id_hash": "64817cb0e6eedbac",
+  "measurement": "Separate process per run. A distinct 256-token warmup precedes clearing all model state. Measure from building the first prompt batch to obtaining the last logits, including device synchronization. Exclude startup, tokenization, warmup, output validation and token generation.",
+  "configuration": {
+    "ctx": 4096,
+    "batch": 2048,
+    "tokens": 4096,
+    "threads": 8,
+    "sequences": 1,
+    "n_rs_seq": 31,
+    "kv_unified": true,
+    "kv_type": "f16",
+    "flash_attn": true,
+    "gpu_layers": 99,
+    "GGML_METAL_TQ1_POPCOUNT": 1,
+    "GGML_METAL_TQ1_VERIFY": 1
+  },
+  "groups": {
+    "a": "GGML_METAL_TQ1_PREFILL=0, ubatch 256",
+    "b": "GGML_METAL_TQ1_PREFILL=1, ubatch 256",
+    "c": "GGML_METAL_TQ1_PREFILL=1, ubatch 2048"
+  },
+  "clock_sampling": "Mean frequency during samples with GPU busy fraction above 92% over each process, including warmup. Group medians use wall time without clock correction.",
+  "checks": {
+    "initial_last_position": -1,
+    "final_last_position": 4095,
+    "finite_logits": 248320,
+    "argmax": 198,
+    "logits_sha256": "f67f921abf66ab035eb48b9b0512ce37cb4e982462b5eb51539d184dcb4169b2",
+    "all_logits_byte_identical": true,
+    "matches_original_engine": true
+  },
+  "goal": {
+    "tokens": 4096,
+    "seconds": 2,
+    "met": false
+  },
+  "summary": {
+    "a": {
+      "ubatch": 256,
+      "fast_prefill": false,
+      "median_seconds": 32.282387,
+      "min_seconds": 29.290574,
+      "max_seconds": 37.085413,
+      "median_tps": 126.88,
+      "median_busy_gpu_mhz": 1097
+    },
+    "b": {
+      "ubatch": 256,
+      "fast_prefill": true,
+      "median_seconds": 28.467893,
+      "min_seconds": 27.108556,
+      "max_seconds": 35.314293,
+      "median_tps": 143.881,
+      "median_busy_gpu_mhz": 1148,
+      "throughput_gain_percent": 13.4
+    },
+    "c": {
+      "ubatch": 2048,
+      "fast_prefill": true,
+      "median_seconds": 28.403848,
+      "min_seconds": 28.060243,
+      "max_seconds": 34.320277,
+      "median_tps": 144.206,
+      "median_busy_gpu_mhz": 1139,
+      "throughput_gain_percent": 13.65
+    }
+  },
+  "trials": [
+    {
+      "order": 1,
+      "label": "a1",
+      "fast_prefill": false,
+      "ubatch": 256,
+      "seconds": 29.290574,
+      "tokens_per_second": 139.84021,
+      "busy_gpu_mhz": 1207,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 2,
+      "label": "b1",
+      "fast_prefill": true,
+      "ubatch": 256,
+      "seconds": 27.108556,
+      "tokens_per_second": 151.096205,
+      "busy_gpu_mhz": 1199,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 3,
+      "label": "c1",
+      "fast_prefill": true,
+      "ubatch": 2048,
+      "seconds": 28.060243,
+      "tokens_per_second": 145.971649,
+      "busy_gpu_mhz": 1160,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 4,
+      "label": "b2",
+      "fast_prefill": true,
+      "ubatch": 256,
+      "seconds": 28.467893,
+      "tokens_per_second": 143.881389,
+      "busy_gpu_mhz": 1148,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 5,
+      "label": "c2",
+      "fast_prefill": true,
+      "ubatch": 2048,
+      "seconds": 28.403848,
+      "tokens_per_second": 144.205813,
+      "busy_gpu_mhz": 1139,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 6,
+      "label": "a2",
+      "fast_prefill": false,
+      "ubatch": 256,
+      "seconds": 32.282387,
+      "tokens_per_second": 126.880334,
+      "busy_gpu_mhz": 1097,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 7,
+      "label": "c3",
+      "fast_prefill": true,
+      "ubatch": 2048,
+      "seconds": 34.320277,
+      "tokens_per_second": 119.346357,
+      "busy_gpu_mhz": 981,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 8,
+      "label": "a3",
+      "fast_prefill": false,
+      "ubatch": 256,
+      "seconds": 37.085413,
+      "tokens_per_second": 110.447738,
+      "busy_gpu_mhz": 970,
+      "thermal_states": [
+        1
+      ]
+    },
+    {
+      "order": 9,
+      "label": "b3",
+      "fast_prefill": true,
+      "ubatch": 256,
+      "seconds": 35.314293,
+      "tokens_per_second": 115.987032,
+      "busy_gpu_mhz": 941,
+      "thermal_states": [
+        1
+      ]
+    }
+  ],
+  "sources_sha256": {
+    "llama.cpp/ggml/src/ggml-metal/ggml-metal-ops.cpp": "a6caad647756ecc516dc4a7084fbfc912eb9727c7ec18da235cc6e4353c1f98e",
+    "llama.cpp/ggml/src/ggml-metal/kernels/fa_f16.metal": "0861893d9feb0504fc5d8e0526ca6b9f017dc91f6cfd6c1397b40a04f40d5f71",
+    "llama.cpp/ggml/src/ggml-metal/kernels/gated_delta_net.metal": "6c996519ffdfd8e7c10f6062f87797f4a5ebed54d88bfa344bc0ed818925468f",
+    "llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal": "be00a67324e459fda36559342f6b3869aff22a5ffc4050f30fffe7b72cbc09c3",
+    "llama.cpp/ggml/src/ggml-metal/kernels/quantize.metal": "18a60267ffe3e264b60c472402d46618cbea2b9d75213fa09e7ca7fad90b5d1b"
+  }
+}
