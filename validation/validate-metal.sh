@@ -5,7 +5,7 @@ V=$(cd "$(dirname "$0")" && pwd)
 # Optional second argument for a full check against the original Loyal GGUF.
 model=${2:-}
 if [ -n "$model" ]; then
-    if [ ! -r "$model" ]; then
+    if [ ! -f "$model" ] || [ ! -r "$model" ]; then
         echo "Cannot read $model" >&2
         exit 1
     fi
@@ -34,6 +34,14 @@ run_case() {
         /usr/bin/grep -m 1 -F "loaded $kernel" "$scratch/metal.log" || { echo "Missing required Metal dispatch: $kernel" >&2; return 1; }
     fi
 }
+# Use the same vocabulary weights for paired and single-token projections.
+# Only the explicit model argument enables the full TQ1 cache check.
+set -- "$scratch/check-q3"
+if [ -n "$model" ]; then
+    set -- "$@" "$model"
+elif [ -f "$V/../model/loyal-6gb.gguf" ]; then
+    set -- "$@" "$V/../model/loyal-6gb.gguf"
+fi
 unset FUSED RESIDUAL FORCE_FLOAT CHECK_FLOAT CHECK_TQ1_SCRATCH CHECK_TQ1_RECURRENT TQ1_BATCH_TEST TQ1_TAIL_TEST CHECK_Q3_VECTORS
 unset GGML_METAL_TQ1_BIT_PREFILL GGML_METAL_TQ1_BIT_ORDERED GGML_METAL_TQ1_BIT_LUT GGML_METAL_TQ1_LUT_CACHE GGML_METAL_TQ1_LUT_BALANCE GGML_METAL_TRACE_DISPATCH
 export MAX_N=8 GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 GGML_METAL_TQ1_PREFILL=1
@@ -131,7 +139,7 @@ if grep -q 'kernel void kernel_tq1_lut4_8' ggml/src/ggml-metal/kernels/mul_mv.me
         fi
     done
     run_case kernel_mul_mv_packed_q3_K_2 env GGML_METAL_TQ1_BIT_PREFILL=1 GGML_METAL_TRACE_DISPATCH=1 \
-        CHECK_Q3_VECTORS=1 "$scratch/check-q3"
+        CHECK_Q3_VECTORS=1 "$@"
     grep -m 1 -F "METAL_DISPATCH kernel_mul_mv_packed_q3_K_2 206 33 1" "$scratch/metal.log"
     if grep -Eq '^METAL_DISPATCH kernel_(mul_mm|mul_mv_mma|tq1_head_)' "$scratch/metal.log"; then
         echo "Unexpected matrix kernel for vocabulary logits" >&2
@@ -219,12 +227,7 @@ if grep -q 'kernel void kernel_tq1_batch_pack' ggml/src/ggml-metal/kernels/mul_m
     fi
 fi
 run_case kernel_tq1_rms_fwht_q8 "$scratch/check-rms"
-model="$V/../model/loyal-6gb.gguf"
-if [ -f "$model" ]; then
-    run_case kernel_mul_mv_packed_q3_K "$scratch/check-q3" "$model"
-else
-    run_case kernel_mul_mv_packed_q3_K "$scratch/check-q3"
-fi
+run_case kernel_mul_mv_packed_q3_K "$@"
 if grep -q -F 'inline void tq1_unpack_five(' ggml/src/ggml-metal/kernels/mul_mv.metal; then
     /usr/bin/python3 "$V/check-five.py"
 elif grep -q -F 'simd_shuffle(q - (q >> 31)' ggml/src/ggml-metal/kernels/mul_mv.metal; then
