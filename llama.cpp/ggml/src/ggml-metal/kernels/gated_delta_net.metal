@@ -324,3 +324,147 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float2, 2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<float4, 4>;
 #endif
+
+// Update four rows and broadcast their reductions to all lanes. The
+// packed loads also handle views that are only aligned to a float.
+inline float4 tq1_gdn_rows(
+        thread float (& ls)[4][4],
+        device const float * q,
+        device const float * k,
+        device const float * v,
+        float log_decay, float beta) {
+    const float4 key   = *(device const packed_float4 *) k;
+    const float4 query = *(device const packed_float4 *) q;
+    const float4 value = *(device const packed_float4 *) v;
+    const float decay = exp(log_decay);
+    float4 sk = 0.0f;
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            ls[r][j] *= decay;
+            sk[r] += ls[r][j]*key[j];
+        }
+    }
+    sk = simd_sum(sk);
+    float4 y = 0.0f;
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        const float delta = (value[r] - sk[r])*beta;
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            ls[r][j] += key[j]*delta;
+            y[r] += ls[r][j]*query[j];
+        }
+    }
+    return simd_sum(y);
+}
+
+// Each SIMD group updates four neighboring rows of a 128-wide state.
+// Reuse Q, K, gate and beta across the four rows. Keep the four contiguous
+// channels per lane and the same FP32 reduction order as the general path.
+kernel void kernel_tq1_prefill_gdn(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device char * dst,
+        device char * dst_fuse,
+        device const char * pk,
+        device const char * pv,
+        device const char * pgb,
+        device const char * n_rep,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short D = 128;
+    constexpr short R = 4;
+    const uint seq = group.z;
+    const uint h = group.y;
+    const uint row = (group.x*2 + sg)*R;
+    const uint q_head = h%args.ne01;
+    const uint k_head = h%args.ne11;
+    const float scale = 1.0f/sqrt(float(D));
+    const uint base = ((seq*args.ne21 + h)*D + row)*D + 4*lane;
+    device const float * src = (device const float *) s + base;
+    device float * state = (args.nb_out ? (device float *) dst_fuse :
+            (device float *) dst + args.ne22*args.ne21*D*args.ne23) + base;
+    device float * out = (device float *) dst + (seq*args.ne22*args.ne21 + h)*D + row;
+    device const float * q_ptr = (device const float *) (q + seq*args.nb03 + q_head*args.nb01) + 4*lane;
+    device const float * k_ptr = (device const float *) (k + seq*args.nb13 + k_head*args.nb11) + 4*lane;
+    device const float * v_ptr = (device const float *) (v + seq*args.nb23 + h*args.nb21) + row;
+    device const float * b_ptr = (device const float *) b + seq*args.ne22*args.ne21 + h;
+    device const float * g_ptr = (device const float *) g + seq*args.ne22*args.ne21 + h;
+    float ls[R][4];
+    FOR_UNROLL (short r = 0; r < R; ++r) {
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            ls[r][j] = src[r*D + j];
+        }
+    }
+
+    // Apply pending updates before the new tokens. A replay snapshot
+    // belongs to the state at this boundary, before the new writes.
+    if (args.n_pend > 0) {
+        const int nr = ((device const int *) n_rep)[seq];
+        device const char * pk0 = pk + seq*args.nb63 + k_head*args.nb61;
+        device const char * pv0 = pv + seq*args.nb73 + h*args.nb71;
+        device const char * pgb0 = pgb + seq*args.nb83 + h*args.nb81;
+        for (int t = 0; t < nr; ++t) {
+            device const float * key = (device const float *) (pk0 + t*args.nb62) + 4*lane;
+            device const float * val = (device const float *) (pv0 + t*args.nb72) + row;
+            const float decay = exp(*(device const float *) (pgb0 + t*args.nb82));
+            const float beta = *(device const float *) (pgb0 + (t + args.n_pend)*args.nb82);
+            FOR_UNROLL (short r = 0; r < R; ++r) {
+                float sk = 0.0f;
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    ls[r][j] *= decay;
+                    sk += ls[r][j]*key[j];
+                }
+                const float d = (val[r] - simd_sum(sk))*beta;
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    ls[r][j] += key[j]*d;
+                }
+            }
+        }
+    }
+    if (args.keep) {
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                state[r*D + j] = ls[r][j];
+            }
+        }
+    }
+
+    // Two successive tokens share an output store. Each step consumes
+    // the state left by the preceding one, including at the odd tail.
+    const uint step = args.ne21*D;
+    const uint full = uint(args.ne22)/2*2;
+    #pragma unroll 1
+    for (uint t = 0; t < full; t += 2) {
+        float4 stored = 0.0f;
+        FOR_UNROLL (ushort i = 0; i < 2; ++i) {
+            const uint pos = t + i;
+            const float4 y = tq1_gdn_rows(ls, q_ptr + pos*args.ns02, k_ptr + pos*args.ns12,
+                    v_ptr + pos*args.ns22, g_ptr[pos*args.ne21], b_ptr[pos*args.ne21]);
+            if (lane == i) {
+                stored = y;
+            }
+        }
+        if (lane < 2) {
+            *(device packed_float4 *) (out + (t + lane)*step) = stored*scale;
+        }
+    }
+    if (full < uint(args.ne22)) {
+        const float4 y = tq1_gdn_rows(ls, q_ptr + full*args.ns02, k_ptr + full*args.ns12,
+                v_ptr + full*args.ns22, g_ptr[full*args.ne21], b_ptr[full*args.ne21]);
+        if (lane == 0) {
+            *(device packed_float4 *) (out + full*step) = y*scale;
+        }
+    }
+    if (!args.keep) {
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            FOR_UNROLL (short j = 0; j < 4; ++j) {
+                state[r*D + j] = ls[r][j];
+            }
+        }
+    }
+}

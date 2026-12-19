@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1900,6 +1901,44 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
+#ifdef GGML_USE_METAL
+// The streaming TQ1 attention kernel accumulates in the order of the
+// supplied row list. A newly freed KV range can put the end of a prompt
+// before its prefix in storage. A different FP32 order can then change
+// a later Q8 rounding decision, even with the same tokens and positions.
+static bool tq1_position_order(const llama_model & model) {
+    static const bool enabled = [] {
+        const auto on = [](const char * name, bool fallback) {
+            const char * value = std::getenv(name);
+            return value ? std::strcmp(value, "1") == 0 : fallback;
+        };
+        return on("GGML_METAL_TQ1_BIT_PREFILL", false) && on("GGML_METAL_TQ1_POPCOUNT", false) &&
+               on("GGML_METAL_TQ1_PREFILL", true);
+    }();
+    return enabled && model.arch == LLM_ARCH_QWEN35 && !model.layers.empty() &&
+           model.layers[0].ffn_up && model.layers[0].ffn_up->type == GGML_TYPE_TQ1_0;
+}
+
+static void tq1_order_kv_rows(const llama_kv_cells & cells, int32_t * rows, int64_t count) {
+    const auto before = [&cells](int32_t lhs, int32_t rhs) {
+        return cells.pos_get(lhs) < cells.pos_get(rhs);
+    };
+    // Padding is a suffix of -1 entries. Do not pass it to pos_get.
+    int32_t * end = std::partition_point(rows, rows + count, [](int32_t i) { return i >= 0; });
+    int32_t * split = std::is_sorted_until(rows, end, before);
+    if (split == end) {
+        return;
+    }
+    // One reused range normally gives two sorted runs. Preserve cell
+    // order for equal positions, including cells shared by sequences.
+    if (std::is_sorted(split, end, before)) {
+        std::inplace_merge(rows, split, end, before);
+    } else {
+        std::stable_sort(rows, end, before);
+    }
+}
+#endif
+
 void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
@@ -1913,6 +1952,13 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         int32_t * data = (int32_t *) attn_mask.rows->data;
 
         cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
+#ifdef GGML_USE_METAL
+        if (tq1_position_order(model)) {
+            for (int64_t i = 0; i < n_slices; ++i) {
+                tq1_order_kv_rows(cells, data + i*n_rows, n_rows);
+            }
+        }
+#endif
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending

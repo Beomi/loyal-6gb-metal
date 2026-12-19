@@ -570,6 +570,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             // Start the first few layers quickly. Grow subsequent chunks to amortize command-buffer boundaries.
             const bool ramp = ggml_metal_use_tq1_decode() && gf->n_nodes > 1024;
             int n_nodes_chunk = ramp ? 96 : 256;
+            // The serial submission path binds device-created, tracked
+            // buffers on one command queue. Share temporary storage only
+            // within this graph. Concurrent host encoders keep their own.
+            struct ggml_metal_buffer_id scratch = { nil, 0 };
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
@@ -585,6 +589,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
+
+                if (ramp) {
+                    ggml_metal_op_share_tq1_scratch(ctx_op, &scratch);
+                }
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -610,6 +618,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 }
             }
 
+            [(id<MTLBuffer>) scratch.metal release];
             return GGML_STATUS_SUCCESS;
         }
 

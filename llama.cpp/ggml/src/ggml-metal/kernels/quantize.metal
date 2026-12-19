@@ -609,3 +609,40 @@ template [[host_name("kernel_set_rows_f32_i64_tq2_0")]]  kernel set_rows_qK_t ke
 template [[host_name("kernel_set_rows_f32_i32_tq1_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int32_t, QK_K, block_tq1_0, quantize_tq1_0<float>>;
 template [[host_name("kernel_set_rows_f32_i32_tq2_0")]]  kernel set_rows_qK_t kernel_set_rows_q<float, int32_t, QK_K, block_tq2_0, quantize_tq2_0>;
 
+// Convolution history is contiguous across channels. Tile the transpose
+// so both the channel reads and the token writes are coalesced. The
+// history includes three extra positions before each batch of new tokens.
+kernel void kernel_tq1_prefill_transpose(
+        device const float * src,
+        device float * dst,
+        constant uint & length,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float tile[32][33];
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        const ushort r = i*8 + sg;
+        const uint pos = group.y*32 + r;
+        tile[r][lane] = pos < length ? src[pos*10240 + group.x*32 + lane] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint pos = group.y*32 + lane;
+    if (pos < length) {
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            const ushort r = i*8 + sg;
+            dst[(group.x*32 + r)*length + pos] = tile[lane][r];
+        }
+    }
+}
+
+// Restore the original 48 value heads, 128 channels per head.
+kernel void kernel_tq1_prefill_heads(
+        device const float4 * src,
+        device float4 * dst,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint head = group.x*8 + sg;
+    const uint input = head/3 + (head%3)*16;
+    dst[(group.y*48 + head)*32 + lane] = src[(group.y*48 + input)*32 + lane];
+}

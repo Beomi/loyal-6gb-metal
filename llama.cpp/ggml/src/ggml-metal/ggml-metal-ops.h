@@ -21,6 +21,9 @@ ggml_metal_op_t ggml_metal_op_init(
         bool use_capture,
         int  debug_graph);
 
+// One slot per graph, only while encoding successive chunks on the same queue.
+void ggml_metal_op_share_tq1_scratch(ggml_metal_op_t ctx, struct ggml_metal_buffer_id * scratch);
+
 void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);

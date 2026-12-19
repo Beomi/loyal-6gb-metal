@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <vector>
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cassert>
 #include <random>
@@ -21,6 +22,8 @@ int main(int argc, char ** argv) {
     std::mt19937 rg(93);
     std::normal_distribution<float> rnd(0,1);
     int count=0;
+    int batch_count=0;
+    const bool bits = std::getenv("CHECK_Q3_VECTORS") != nullptr;
     for (int k : {256,512,768,1280,5120,6144}) {
         int m=4110;
         const bool model=argc==2 && k==5120;
@@ -57,9 +60,24 @@ int main(int argc, char ** argv) {
         auto c=ggml_mul_mat(ctx,a,x);
         auto g=ggml_new_graph(ctx);
         ggml_build_forward_expand(g,c);
+        // At 4110 rows the last SIMD group of each paired dispatch is
+        // inactive. Include odd widths and widths beyond verification.
+        std::vector<ggml_tensor *> batches;
+        std::vector<ggml_cgraph *> graphs;
+        if (bits) {
+            for (int n : {2, 3, 7, 8, 9, 17, 65}) {
+                auto * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+                auto * batch = ggml_mul_mat(ctx, a, input);
+                auto * graph = ggml_new_graph(ctx);
+                ggml_build_forward_expand(graph, batch);
+                batches.push_back(batch);
+                graphs.push_back(graph);
+            }
+        }
         auto out=ggml_backend_alloc_ctx_tensors(ctx,backend);
         assert(out);
         std::vector<float> in(k), result(m);
+        std::vector<float> samples, reference;
         double err=0,den=0,worst=0;
         for(int trial=0;trial<7;++trial) {
             for(int j=0;j<k;j++) {
@@ -73,6 +91,10 @@ int main(int argc, char ** argv) {
             ggml_backend_tensor_set(x,in.data(),0,k*4);
             assert(ggml_backend_graph_compute(backend,g)==GGML_STATUS_SUCCESS);
             ggml_backend_tensor_get(c,result.data(),0,m*4);
+            if (bits) {
+                samples.insert(samples.end(), in.begin(), in.end());
+                reference.insert(reference.end(), result.begin(), result.end());
+            }
             for(int r=0;r<m;r++){
                 double ref=0;
                 for(int i=0;i<k;i++) ref+=double(weights[r*k+i])*in[i];
@@ -87,11 +109,34 @@ int main(int argc, char ** argv) {
         }
         printf("K=%d M=%d weights=%s NMSE=%.4g max_error=%.4g\n",k,m,model?"loyal":"synthetic",err/den,worst);
         if(!(err/den < 1.e-10)) return 2;
+        for (size_t i = 0; i < batches.size(); ++i) {
+            const int n = (int) batches[i]->ne[1];
+            auto * input = batches[i]->src[1];
+            std::vector<float> values(k*n), logits(m*n);
+            for (int pos = 0; pos < n; ++pos) {
+                std::copy_n(samples.data() + (pos%7)*k, k, values.data() + pos*k);
+            }
+            ggml_backend_tensor_set(input, values.data(), 0, ggml_nbytes(input));
+            assert(ggml_backend_graph_compute(backend, graphs[i]) == GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(batches[i], logits.data(), 0, ggml_nbytes(batches[i]));
+            for (int pos = 0; pos < n; ++pos) {
+                for (int r = 0; r < m; ++r) {
+                    if (logits[pos*m + r] != reference[(pos%7)*m + r]) {
+                        std::fprintf(stderr, "Q3_K mismatch at K=%d N=%d position=%d row=%d\n", k, n, pos, r);
+                        return 3;
+                    }
+                    ++batch_count;
+                }
+            }
+        }
         ggml_backend_buffer_free(out);
         ggml_free(ctx);
         ggml_backend_buffer_free(wb);
         munmap(p,pages);
     }
     ggml_backend_free(backend);
+    if (bits) {
+        std::printf("PASS: %d paired vocabulary logits match single positions\n", batch_count);
+    }
     printf("PASS: %d scalar outputs\n",count);
 }

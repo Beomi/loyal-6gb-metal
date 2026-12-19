@@ -26,7 +26,7 @@ int main() {
     const bool batch=getenv("TQ1_BATCH_TEST")!=nullptr;
     std::vector<int> widths;
     if (batch) {
-        for (int n:{9,15,16,17,19,23,24,25,31,32,33,47,48,49,53,64,65,95,96,97,127,128,129,191,193,224,255,256}) {
+        for (int n:{9,15,16,17,19,23,24,25,31,32,33,47,48,49,53,64,65,73,80,95,96,97,104,112,113,127,128,129,191,193,224,255,256}) {
             if(n<=max_n) widths.push_back(n);
         }
         assert(!widths.empty());

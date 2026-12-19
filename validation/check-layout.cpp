@@ -44,7 +44,11 @@ int main(int argc, char **) {
                                           : std::vector<int>{512, 32, 16, 128, 4, 8, 64, 256, 512};
     for (int m : rows) {
         const int k = total/m;
-        for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 25, 32}) {
+        for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 25, 32, 104, 257, 511, 512, 513, 1024, 2048, 4096}) {
+            // Exercise both sides of the old 256-column limit on a small matrix.
+            if (n > 104 && k != 512) {
+                continue;
+            }
             if (n > 8 && m%16 != 0) {
                 continue;
             }

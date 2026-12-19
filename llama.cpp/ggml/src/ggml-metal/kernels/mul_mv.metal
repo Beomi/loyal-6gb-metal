@@ -3311,55 +3311,73 @@ kernel void kernel_q3_K_pack_weights(
     }
 }
 
-kernel void kernel_mul_mv_packed_q3_K(
+// The bit-prefill path can request several sets of logits. Two vector
+// reductions share each packed weight. Keep the single-token sum order.
+template<ushort cols>
+kernel void kernel_mul_mv_packed_q3_K_impl(
         device const ushort * data,
         device const float * y,
         device float * out,
-        constant uint2 & shape,
-        uint group [[threadgroup_position_in_grid]],
+        constant uint4 & shape,
+        uint2 group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
-    constexpr short nr = 5;
+    constexpr short nr = cols == 1 ? 5 : 10;
     const uint nb = shape.x;
-    const uint first = (group*2 + sg)*nr;
+    const uint first = (group.x*2 + sg)*nr;
+    if (first >= shape.y) {
+        return;
+    }
     const uint count = shape.y*nb;
     device const char * scales = (device const char *) (data + 48*count);
     device const half * deltas = (device const half *) (data + 56*count);
     const uint col = lane%16;
-    float sum[nr] = {};
+    const uint pos = group.y*cols;
+    float sum[nr][cols] = {};
     for (uint ib = lane/16; ib < nb; ib += 2) {
-        device const float * yp = y + ib*256 + col*16;
-        float v[16];
-        float bias = 0.0f;
-        FOR_UNROLL (short j = 0; j < 16; ++j) {
-            v[j] = yp[j];
-            bias -= 4.0f*v[j];
-        }
-        FOR_UNROLL (short j = 0; j < 15; ++j) {
-            v[j] *= 1.0f/float(1u << (3*(j%5)));
+        float v[cols][16];
+        float bias[cols] = {};
+        FOR_UNROLL (short c = 0; c < cols; ++c) {
+            const uint token = cols == 1 ? 0 : min(pos + c, shape.z - 1);
+            device const float * yp = y + (token*nb + ib)*256 + col*16;
+            FOR_UNROLL (short j = 0; j < 16; ++j) {
+                v[c][j] = yp[j];
+                bias[c] -= 4.0f*v[c][j];
+            }
+            FOR_UNROLL (short j = 0; j < 15; ++j) {
+                v[c][j] *= 1.0f/float(1u << (3*(j%5)));
+            }
         }
         FOR_UNROLL (short r = 0; r < nr; ++r) {
             const uint bi = ib*shape.y + first + r;
             const uint idx = bi*16 + col;
-            float acc = bias;
             const float d = float(scales[idx])*float(deltas[bi]);
-            FOR_UNROLL (short part = 0; part < 3; ++part) {
-                const ushort val = part < 2 ? data[2*idx + part] : data[32*count + idx];
-                FOR_UNROLL (short j = 0; j < 5; ++j) {
-                    acc += float(val & (7u << (3*j)))*v[5*part + j];
+            FOR_UNROLL (short c = 0; c < cols; ++c) {
+                float acc = bias[c];
+                FOR_UNROLL (short part = 0; part < 3; ++part) {
+                    const ushort val = part < 2 ? data[2*idx + part] : data[32*count + idx];
+                    FOR_UNROLL (short j = 0; j < 5; ++j) {
+                        acc += float(val & (7u << (3*j)))*v[c][5*part + j];
+                    }
+                    acc += float(val & 32768u)*(v[c][15]*float(1u << part)*(1.0f/32768));
                 }
-                acc += float(val & 32768u)*(v[15]*float(1u << part)*(1.0f/32768));
+                sum[r][c] += acc*d;
             }
-            sum[r] += acc*d;
         }
     }
     FOR_UNROLL (short r = 0; r < nr; ++r) {
-        const float total = simd_sum(sum[r]);
-        if (lane == 0) {
-            out[first + r] = total;
+        FOR_UNROLL (short c = 0; c < cols; ++c) {
+            const float total = simd_sum(sum[r][c]);
+            if (lane == 0 && pos + c < shape.z) {
+                out[(pos + c)*shape.y + first + r] = total;
+            }
         }
     }
 }
+
+typedef decltype(kernel_mul_mv_packed_q3_K_impl<1>) kernel_q3_vec_t;
+template [[host_name("kernel_mul_mv_packed_q3_K")]]   kernel kernel_q3_vec_t kernel_mul_mv_packed_q3_K_impl<1>;
+template [[host_name("kernel_mul_mv_packed_q3_K_2")]] kernel kernel_q3_vec_t kernel_mul_mv_packed_q3_K_impl<2>;
 
 // The eight positions of a verification block use the same cache as single
 // token decoding. Keep the accumulation order of the Q3_K Metal matrix kernel.
@@ -3446,38 +3464,74 @@ inline ushort tq1_mask_lane(ushort lane) {
     return (lane >> 1) | ((lane & 1) << 4);
 }
 
-// Pack five output rows into eight words per 32 inputs. A group stores
-// 256 bytes of codes and five original half scales. Pad the last group
-// by repeating its last row. The projection only stores real output rows.
+// A TQ1 block stores the first 160 trits in 32-byte planes, the next 80
+// in 16-byte planes, and the last 16 in the four tail bytes. Read four
+// digits at a time. Packed vectors preserve the two-byte GGUF alignment.
+template<bool lookup>
+inline uint tq1_pack_word(device const block_tq1_0 & b, ushort piece) {
+    constexpr uint p3[5] = {1, 3, 9, 27, 81};
+    const ushort offset = piece < 10 ? (piece%2)*16 : 32;
+    device const packed_uchar4 * q = (device const packed_uchar4 *) (b.qs + offset);
+    uint word = 0;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        const uchar4 bytes = piece == 15 ? *((device const packed_uchar4 *) b.qh) : q[j];
+        const uint power = p3[piece == 15 ? j : piece < 10 ? piece/2 : piece - 10];
+        const uint4 t = (((uint4(bytes)*power) & 255u)*3u) >> 8;
+        if (lookup) {
+            const uint index = t.x + 3u*t.y + 9u*t.z + 27u*t.w;
+            word |= index << (7*j);
+        } else {
+            word |= (t.x | (t.y << 2) | (t.z << 4) | (t.w << 6)) << (8*j);
+        }
+    }
+    return word;
+}
+
+// Stage 32 groups of five rows, repeating the last real row for padding.
+// One thread then packs each group's 32-channel slice into eight words.
 kernel void kernel_tq1_pack_weights(
         device const block_tq1_0 * src,
         device uint * dst,
         constant uint2 & shape,
-        uint group [[threadgroup_position_in_grid]],
-        ushort tid [[thread_index_in_threadgroup]],
-        ushort sg [[simdgroup_index_in_threadgroup]],
-        ushort lane [[thread_index_in_simdgroup]]) {
+        uint batch [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
     const uint rows = shape.y;
     const uint nb = shape.x/rows;
     const uint groups = (rows + 4)/5;
     const uint count = nb*groups;
-    const uint col = group/groups;
-    const uint row = group%groups*5;
-    constexpr uint pow3[5] = {1, 3, 9, 27, 81};
+    threadgroup uint2 words[8][160];
+    threadgroup half delta[160];
+    if (tid < 160) {
+        const uint g = batch*32 + tid%32;
+        if (g < count) {
+            const uint row = min(g%groups*5 + tid/32, rows - 1);
+            device const block_tq1_0 & b = src[row*nb + g/groups];
+            FOR_UNROLL (ushort j = 0; j < 8; ++j) {
+                words[j][tid] = uint2(tq1_pack_word<false>(b, 2*j), tq1_pack_word<false>(b, 2*j + 1));
+            }
+            delta[tid] = b.d;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint group = batch*32 + tid/8;
+    if (group >= count) {
+        return;
+    }
+    const ushort sg = tid%8;
     uint m[5], n[5];
     half d[5];
     FOR_UNROLL (short r = 0; r < 5; ++r) {
-        device const block_tq1_0 & b = src[min(row + r, rows - 1)*nb + col];
-        const int t = tid < 160 ? tq1_0_trit(b.qs[lane], pow3[tid/32]) :
-                      tid < 240 ? tq1_0_trit(b.qs[32 + tid%16], pow3[(tid - 160)/16]) :
-                                  tq1_0_trit(b.qh[tid%4], pow3[(tid - 240)/4]);
-        const int v = simd_shuffle(t, tq1_mask_lane(lane));
-        m[r] = (uint) simd_vote::vote_t(simd_ballot(v != 0));
-        n[r] = (uint) simd_vote::vote_t(simd_ballot(v < 0));
-        d[r] = b.d;
-    }
-    if (lane != 0) {
-        return;
+        // Interleave channels 0..15 and 16..31 like tq1_mask_lane.
+        // For digits 0, 1, 2 the low bit marks zero weights. Both bits
+        // clear means a negative weight.
+        const ushort pos = r*32 + tid/8;
+        const uint2 v = words[sg][pos];
+        constexpr uint even = 0x55555555u;
+        const uint low  = (v.x & even) | ((v.y & even) << 1);
+        const uint high = ((v.x >> 1) & even) | (v.y & ~even);
+        m[r] = ~low;
+        n[r] = ~(low | high);
+        d[r] = delta[pos];
     }
 
     // Encode the first three trits with two spare-sign markers. When all
@@ -3625,11 +3679,12 @@ kernel void kernel_tq1_mul_encode_q8_impl(
     tq1_write_bits<mma>(v, mx, bits, ib, tid, lane, sg, groups.x, groups.y, group.y);
 }
 
-inline float tq1_fwht_tile(float v, threadgroup float * tile, ushort tid, ushort lane, ushort sg) {
+template<typename T>
+inline T tq1_fwht_tile(T v, threadgroup T * tile, ushort tid, ushort lane, ushort sg) {
     // First five butterfly steps within a SIMD group, then transpose in threadgroup
     // memory so that the remaining five steps can use the same shuffle pattern.
     FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
-        const float w = simd_shuffle_xor(v, i);
+        const T w = simd_shuffle_xor(v, i);
         v = (lane & i) ? w - v : w + v;
     }
     tile[tid] = v;
@@ -3637,7 +3692,7 @@ inline float tq1_fwht_tile(float v, threadgroup float * tile, ushort tid, ushort
     const ushort p = lane*32 + sg;
     v = tile[p];
     FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
-        const float w = simd_shuffle_xor(v, i);
+        const T w = simd_shuffle_xor(v, i);
         v = (lane & i) ? w - v : w + v;
     }
     tile[p] = v;
@@ -3646,7 +3701,7 @@ inline float tq1_fwht_tile(float v, threadgroup float * tile, ushort tid, ushort
 }
 
 // After preflight the only consumer is a TQ1 projection in this encoder.
-template<bool recurrent, bool mma = false, bool save = false, bool attention = false>
+template<bool recurrent, bool mma = false, bool save = false, bool attention = false, bool prefill = false>
 kernel void kernel_tq1_transform(
         device const float * x,
         device const float * gain,
@@ -3662,6 +3717,7 @@ kernel void kernel_tq1_transform(
         device float * pv,
         device float * pg,
         device float * pb,
+        constant uint & saved,
         uint2 gid [[threadgroup_position_in_grid]],
         uint2 grid [[threadgroups_per_grid]],
         ushort tid [[thread_index_in_threadgroup]],
@@ -3675,7 +3731,9 @@ kernel void kernel_tq1_transform(
     threadgroup float * tile = (threadgroup float *) values;
     threadgroup float mx[32];
     const uint idx = group*1024 + tid;
-    if (save) {
+    // In a long prefill the four source views point at the retained
+    // suffix. Only the retained columns belong in the replay cache.
+    if (save && col < saved) {
         if (idx < 2048) {
             pk[col*2048 + idx] = key[col*2048 + idx];
         }
@@ -3713,10 +3771,18 @@ kernel void kernel_tq1_transform(
     }
     v = tq1_fwht_tile(v, tile, tid, lane, sg)*signs[idx];
     const uint nb = grid.x*4;
-    tq1_write_bits<mma>(v, mx + (sg/8)*8, bits, idx/256 + col*nb, tid%256, lane, sg%8, nb, grid.y, col);
+    if (prefill) {
+        // The prefill projection packs neighboring tokens together, so
+        // materialize the signed FP32 transform in private scratch.
+        ((device float *) bits)[col*nb*256 + idx] = v;
+    } else {
+        tq1_write_bits<mma>(v, mx + (sg/8)*8, bits, idx/256 + col*nb, tid%256, lane, sg%8, nb, grid.y, col);
+    }
 }
 
 typedef decltype(kernel_tq1_transform<true>) kernel_tq1_transform_t;
+template [[host_name("kernel_tq1_bit_fwht_gdn")]]    kernel kernel_tq1_transform_t kernel_tq1_transform<true, false, false, false, true>;
+template [[host_name("kernel_tq1_bit_fwht_save")]]   kernel kernel_tq1_transform_t kernel_tq1_transform<true, false, true, false, true>;
 template [[host_name("kernel_tq1_gdn_fwht")]]    kernel kernel_tq1_transform_t kernel_tq1_transform<true>;
 template [[host_name("kernel_tq1_swiglu_fwht")]] kernel kernel_tq1_transform_t kernel_tq1_transform<false>;
 template [[host_name("kernel_tq1_swiglu_fwht_mma")]] kernel kernel_tq1_transform_t kernel_tq1_transform<false, true>;
@@ -3823,6 +3889,29 @@ kernel void kernel_tq1_batch_pack(
     const uint part = (tile/tiles*nb + group.x)*1024 + 32*j + l;
     const uint pos = (part*tiles + tile%tiles)*2 + (col & 1);
     dst[pos] = group.y < shape.z ? half(src[(group.y*nb + group.x)*256 + tid]) : 0.0h;
+}
+
+// One group packs 32 complete positions of a 256-element activation block.
+// Assemble four adjacent half2 fragments in registers before a single
+// 16-byte write. The byte layout matches kernel_tq1_batch_pack exactly.
+kernel void kernel_tq1_prefill_pack32(
+        device const float * src,
+        device uint4 * dst,
+        constant uint4 & shape,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint stride = shape.x*256;
+    const ushort pair = tid/256;
+    const ushort row = 2*(tid/64%4) + (lane/8)%2;
+    const ushort j = 8*(tid/16%4) + lane%8;
+    const ushort l = ((row & 4) << 2) | ((pair & 2) << 2) | ((row & 3) << 1) | (pair & 1);
+    src += (group.y*32 + 2*pair)*stride + group.x*256 + tid%256;
+    uint4 packed;
+    FOR_UNROLL (short tile = 0; tile < 4; ++tile) {
+        packed[tile] = as_type<uint>(half2(src[(8*tile)*stride], src[(8*tile + 1)*stride]));
+    }
+    dst[(group.y*shape.x + group.x)*1024 + j*32 + l] = packed;
 }
 
 template<short tiles>
@@ -4001,20 +4090,24 @@ kernel void kernel_tq1_q8_mma(
     }
 }
 
-template<short nc, bool add = false>
+template<short nc, bool add = false, bool batch = false, bool whole = false>
 kernel void kernel_mul_mv_tq1_popcount(
         device const uint * masks,
         device const uint * bits,
         device float * out,
-        constant uint2 & shape,
+        constant uint4 & shape,
         device const float * residual,
-        uint group [[threadgroup_position_in_grid]],
+        uint2 group [[threadgroup_position_in_grid]],
         ushort lane [[thread_index_in_simdgroup]],
         ushort sg [[simdgroup_index_in_threadgroup]]) {
     constexpr short nr = 5;
     const uint nb = shape.x;
     const uint groups = (shape.y + nr - 1)/nr;
-    const uint g = group*(nc == 1 ? 8 : 2) + sg;
+    // Both passes read the complete input and write disjoint columns.
+    const uint cols = batch ? shape.z : nc;
+    const uint first = batch ? shape.w + group.y*nc : 0;
+    const uint warp = group.x*(nc == 1 ? 8 : 2) + sg;
+    const uint g = whole ? 4*warp + lane/8 : warp;
     if (g >= groups) {
         return;
     }
@@ -4026,7 +4119,7 @@ kernel void kernel_mul_mv_tq1_popcount(
     device const half * scales = (device const half *) (masks + 64*count);
     float sums[nc][nr] = {};
 
-    for (uint ib = lane/8; ib < nb; ib += 4) {
+    for (uint ib = whole ? 0 : lane/8; ib < nb; ib += whole ? 1 : 4) {
         const uint block = ib*groups + g;
         const uint idx = block*8 + l;
         const uint4 a = lo[idx];
@@ -4036,10 +4129,10 @@ kernel void kernel_mul_mv_tq1_popcount(
         tq1_unpack_five(a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, m, n);
         tq1_scales_five(scales, block, count, d);
         FOR_UNROLL (short col = 0; col < nc; ++col) {
-            const float scale = as_type<float>(bits[64*nc*nb + col*nb + ib]);
+            const float scale = as_type<float>(bits[64*cols*nb + (first + col)*nb + ib]);
             uint planes[8];
             FOR_UNROLL (short j = 0; j < 8; ++j) {
-                planes[j] = bits[((ib*nc + col)*8 + l)*8 + j];
+                planes[j] = bits[((ib*cols + first + col)*8 + l)*8 + j];
             }
             FOR_UNROLL (short r = 0; r < nr; ++r) {
                 // The bit weights sum to zero, so XOR negates x without a correction.
@@ -4047,15 +4140,23 @@ kernel void kernel_mul_mv_tq1_popcount(
                 FOR_UNROLL (short j = 0; j < 8; ++j) {
                     dot += (int) popcount((planes[j] ^ n[r]) & m[r])*(j == 7 ? -127 : (1 << j));
                 }
-                sums[col][r] += float(dot)*(float(d[r])*scale);
+                if (whole) {
+                    // Match the lookup reduction for a short prompt. One
+                    // group of eight lanes covers the entire scale block.
+                    dot = quad_sum(dot);
+                    dot += simd_shuffle_xor(dot, 4);
+                    sums[col][r] = fma(float(dot)*scale, float(d[r]), sums[col][r]);
+                } else {
+                    sums[col][r] += float(dot)*(float(d[r])*scale);
+                }
             }
         }
     }
     FOR_UNROLL (short col = 0; col < nc; ++col) {
         FOR_UNROLL (short r = 0; r < nr; ++r) {
-            const float value = simd_sum(sums[col][r]);
-            if (lane == 0 && row + r < shape.y) {
-                const uint pos = col*shape.y + row + r;
+            const float value = whole ? sums[col][r] : simd_sum(sums[col][r]);
+            if ((whole ? l : lane) == 0 && row + r < shape.y) {
+                const uint pos = (first + col)*shape.y + row + r;
                 out[pos] = add ? value + residual[pos] : value;
             }
         }
@@ -4063,6 +4164,12 @@ kernel void kernel_mul_mv_tq1_popcount(
 }
 
 typedef decltype(kernel_mul_mv_tq1_popcount<1>) kernel_tq1_bits_t;
+
+template [[host_name("kernel_tq1_block_2")]]     kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, false, false, true>;
+template [[host_name("kernel_tq1_block_3")]]     kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, false, false, true>;
+template [[host_name("kernel_tq1_block_add_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, true,  false, true>;
+template [[host_name("kernel_tq1_block_add_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, true,  false, true>;
+
 template [[host_name("kernel_mul_mv_tq1_popcount_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1>;
 template [[host_name("kernel_mul_mv_tq1_popcount_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2>;
 template [[host_name("kernel_mul_mv_tq1_popcount_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3>;
@@ -4071,6 +4178,11 @@ template [[host_name("kernel_mul_mv_tq1_popcount_5")]] kernel kernel_tq1_bits_t 
 template [[host_name("kernel_mul_mv_tq1_popcount_6")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<6>;
 template [[host_name("kernel_mul_mv_tq1_popcount_7")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<7>;
 template [[host_name("kernel_mul_mv_tq1_popcount_8")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<8>;
+
+template [[host_name("kernel_tq1_bit_batch_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, false, true>;
+template [[host_name("kernel_tq1_bit_batch_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, false, true>;
+template [[host_name("kernel_tq1_bit_batch_3")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<3, false, true>;
+template [[host_name("kernel_tq1_bit_batch_4")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<4, false, true>;
 
 template [[host_name("kernel_mul_mv_tq1_popcount_add_1")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<1, true>;
 template [[host_name("kernel_mul_mv_tq1_popcount_add_2")]] kernel kernel_tq1_bits_t kernel_mul_mv_tq1_popcount<2, true>;
@@ -4460,3 +4572,770 @@ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq1_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq1_0_f32_impl  <N_R0_TQ1_0>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
+
+// Each SIMD group reduces four rows of a 48-channel FP16 gate. The
+// lane reduction order is the same for a single token and a group of four.
+template<ushort tokens>
+kernel void kernel_tq1_bit_gate_impl(
+        device const half4 * weights,
+        device const float4 * x,
+        device float * out,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = (group.x*4 + sg)*4;
+    const uint first = group.y*tokens;
+    weights += row*1280;
+    x += first*1280;
+    float sums[tokens][4] = {};
+    #pragma unroll 4
+    for (ushort i = lane; i < 1280; i += 32) {
+        float4 values[tokens];
+        FOR_UNROLL (short c = 0; c < tokens; ++c) {
+            values[c] = float4(half4(x[c*1280 + i]));
+        }
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            const float4 w = float4(weights[r*1280 + i]);
+            FOR_UNROLL (short c = 0; c < tokens; ++c) {
+                sums[c][r] += dot(values[c], w);
+            }
+        }
+    }
+    FOR_UNROLL (short c = 0; c < tokens; ++c) {
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            const float result = simd_sum(sums[c][r]);
+            if (lane == 0) {
+                out[(first + c)*48 + row + r] = result;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_tq1_bit_gate_impl<1>) kernel_tq1_bit_gate_t;
+template [[host_name("kernel_tq1_bit_gate")]]   kernel kernel_tq1_bit_gate_t kernel_tq1_bit_gate_impl<1>;
+template [[host_name("kernel_tq1_bit_gate_4")]] kernel kernel_tq1_bit_gate_t kernel_tq1_bit_gate_impl<4>;
+
+// Transpose 256 GGUF blocks per threadgroup. Each thread reads one
+// complete block, then writes the codes for four rows in contiguous runs.
+// One 7-bit code represents four trits. The eighth 28-bit word is split
+// across the high nibbles of the first seven words.
+kernel void kernel_tq1_lut_weights(
+        device const block_tq1_0 * src,
+        device uint * dst,
+        constant uint2 & shape,
+        uint group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const uint rows = shape.y;
+    const uint nb = shape.x/rows;
+    const uint ib = group/(rows/256);
+    const uint tile = group%(rows/256)/4;
+    const ushort lane = tid%64;
+    const ushort r = tid/64;
+    const uint slot = group%4*64 + lane;
+    const uint row = tile*1024 + (slot/128)*512 + r*128 + slot%128;
+    device const block_tq1_0 & b = src[row*nb + ib];
+    threadgroup uint codes[64][64];
+    FOR_UNROLL (short piece = 0; piece < 16; ++piece) {
+        codes[piece/2*8 + 2*r + piece%2][lane] = tq1_pack_word<true>(b, piece);
+    }
+    ((device half *) (dst + shape.x*14))[ib*rows + row] = b.d;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (ushort i = 0; i < 2; ++i) {
+        const uint step = r + 4*i;
+        const uint tail = codes[8*step + 7][lane];
+        const uint offset = ((tile*nb + ib)*8 + step)*7*256 + slot;
+        FOR_UNROLL (ushort j = 0; j < 7; ++j) {
+            const uint high = (tail >> (4*j)) & 15u;
+            dst[offset + j*256] = codes[8*step + j][lane] | (high << 28);
+        }
+    }
+}
+
+// A four-trit code k in [0,39] has two slots, k and 80 + tq1_lut_peer(k).
+// Its sign reversal (80 - k) uses 79 - k. Slot 120 is the all-zero code.
+// The XOR changes only the three bank bits, so the second address is
+// unique and the same function also recovers k from the copy's offset.
+inline uint tq1_lut_peer(uint k) {
+    return k ^ (2u + k/8);
+}
+
+// Assign all four lookups in a word at once. The 32 lanes are partitioned
+// into four sets of eight banks. Each set solves one independent table.
+// Repeated reads of a value use the same address throughout the SIMD group.
+inline uint tq1_balance_word(uint word, ushort lane) {
+    uint keys[4];
+    uint3 seen = 0;
+    FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+        const uint code = (word >> (7*j)) & 127u;
+        const uint key = code == 40 ? 80 : code - uint(code > 40);
+        keys[j] = key;
+        const uint bit = 1u << (key%32);
+        const uint3 present = simd_or(uint3(key < 32 ? bit : 0,
+                                           key >= 32 && key < 64 ? bit : 0,
+                                           key >= 64 ? bit : 0));
+        if (lane/8 == j) {
+            seen = present;
+        }
+    }
+
+    // Count distinct keys for this bank. Key 80 and its physical address
+    // 120 both use bank zero. Positions 0..4 of state denote occupied
+    // primary slots and 5..9 denote copies. The high half counts all reads.
+    const uint3 bits = (seen >> (lane%8)) & 0x01010101u;
+    const uint mask = bits.x | (bits.y << 1) | (bits.z << 2);
+    const uint primary = (mask & 1) | ((mask >> 7) & 2) | ((mask >> 14) & 4) |
+                         ((mask >> 21) & 8) | ((mask & 2) << 3);
+    uint state = (popcount(mask) << 16) | primary;
+
+    // Each step pairs disjoint banks. Move a value only if this reduces
+    // the difference in load. On the reverse pass a bank can also send
+    // a copy back. Both endpoints prefer moving the primary when possible.
+    FOR_UNROLL (ushort pass = 0; pass < 2; ++pass) {
+        FOR_UNROLL (ushort j = 0; j < 5; ++j) {
+            const ushort i = pass ? 4 - j : j;
+            const uint peer = simd_shuffle_xor(state, i + 2);
+            const int delta = int(state >> 16) - int(peer >> 16);
+            const uint orig = 1u << i;
+            const uint copy = orig << 5;
+            const uint send = state & (orig | copy);
+            const uint take = peer  & (orig | copy);
+            const uint debit  = (1u << 16) + (!pass || (send & orig) ? orig : copy);
+            const uint credit = (1u << 16) + (!pass || (take & orig) ? copy : orig);
+            state = select(state, state - debit,  delta >  1 && send != 0);
+            state = select(state, state + credit, delta < -1 && take != 0);
+        }
+    }
+    uint packed = 0;
+    FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+        const uint key = keys[j];
+        const uint owner = simd_shuffle(state, ushort(8*j + key%8));
+        const bool moved = key < 40 && !(owner & (1u << (key/8)));
+        const uint slot = moved ? 80 + tq1_lut_peer(key) : (key == 80 ? 120 : key);
+        packed |= slot << (7*j);
+    }
+    return packed;
+}
+
+// Eight 32-bit words contain the original 32 seven-bit lookups. The
+// eighth word travels in the high nibbles of the first seven. The new
+// addresses fit in the same bits, so each cached block still uses 58 bytes.
+kernel void kernel_tq1_lut_balance_121(
+        device uint * codes,
+        constant uint2 & shape,
+        uint gid [[thread_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (gid/2 >= shape.x) {
+        return;
+    }
+    codes += gid/256*7*256 + gid%256;
+    uint words[8] = {};
+    FOR_UNROLL (short j = 0; j < 7; ++j) {
+        words[j] = codes[j*256];
+        words[7] |= (words[j] >> 28) << (4*j);
+    }
+    #pragma unroll 4
+    for (short j = 0; j < 8; ++j) {
+        words[j] = tq1_balance_word(words[j], lane);
+    }
+    FOR_UNROLL (short j = 0; j < 7; ++j) {
+        codes[j*256] = words[j] | ((words[7] >> (4*j)) << 28);
+    }
+}
+
+// Each thread stores two rows, 256 channels per row. For each 32-channel
+// group, the sixteen seven-bit indices occupy three words and one half-word.
+// Arrange them in the same order as the lanes of the popcount kernel.
+kernel void kernel_tq1_ordered_weights(
+        device const block_tq1_0 * src,
+        device uint * dst,
+        constant uint2 & shape,
+        uint id [[thread_position_in_grid]]) {
+    const uint rows = shape.y;
+    const uint nb = shape.x/rows;
+    const uint row = (id%(rows/2))/256*512 + id%256;
+    const uint ib = id/(rows/2);
+    const uint parts = shape.x*4;
+    device const block_tq1_0 & a = src[row*nb + ib];
+    device const block_tq1_0 & b = src[(row + 256)*nb + ib];
+    for (ushort j = 0; j < 8; ++j) {
+        const uint p = tq1_pack_word<true>(a, 2*j);
+        const uint q = tq1_pack_word<true>(a, 2*j + 1);
+        const uint r = tq1_pack_word<true>(b, 2*j);
+        const uint s = tq1_pack_word<true>(b, 2*j + 1);
+        const uint step = row/512*nb*8 + (ib%4*8 + j)*(nb/4) + ib/4;
+        const uint ix = step*256 + id%256;
+        ((device uint2 *)dst)[ix] = uint2(p | (s << 28), q | ((s >> 4) << 28));
+        dst[2*parts + ix] = r | ((s >> 8) << 28);
+        ((device ushort *)(dst + 3*parts))[ix] = ushort(s >> 12);
+    }
+    device half * scales = (device half *)(dst + shape.x*14);
+    scales[ib*rows + row] = a.d;
+    scales[ib*rows + row + 256] = b.d;
+}
+
+// Four independent pairs of Q8 tokens travel in a uint4. Each word holds
+// two signed values a and b as a + 65536*b modulo 2^32. Bias a pairwise
+// sum by 254 in each half. Each half then holds [0, 508], and a complete
+// 256-channel dot fits in [0, 65024]. No carry crosses the token boundary.
+inline void tq1_store_pairs(device uint4 * dst, ushort tid, uint4 a, uint4 b, float4 s0, float4 s1) {
+    // Generate indices 0..40. The low pair uses all nine possibilities,
+    // the high pair only its first five. The final two scales and two
+    // padding vectors give a stride of 64*14 + 4 = 900 uint4 values.
+    if (tid == 0) {
+        dst[896] = as_type<uint4>(select(float4(0), 1.0f/s0, s0 != 0.0f));
+        dst[897] = as_type<uint4>(select(float4(0), 1.0f/s1, s1 != 0.0f));
+    }
+    constexpr uint bias = 254u*0x10001u;
+    dst += (tid/2)*14 + (tid%2)*9;
+    dst[0] = bias - a - b;
+    dst[1] = bias     - b;
+    dst[2] = bias + a - b;
+    dst[3] = bias - a;
+    dst[4] = uint4(bias);
+    if (tid%2 != 0) {
+        return;
+    }
+    dst[5] = bias + a;
+    dst[6] = bias - a + b;
+    dst[7] = bias     + b;
+    dst[8] = bias + a + b;
+}
+
+// Four lanes of data per thread span all 1,024 channels of one token
+// across eight SIMD groups. Use the same FP32 butterfly order as the
+// scalar transform. No product may be contracted into the first add.
+inline float4 tq1_fwht_channels(float4 v, threadgroup float4 * tile, ushort tid, ushort lane) {
+    v = simd_shuffle(v, lane);
+    const float4 a = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = float4(a.xy + a.zw, a.xy - a.zw);
+    FOR_UNROLL (ushort i = 1; i < 32; i *= 2) {
+        const float4 w = simd_shuffle_xor(v, i);
+        v = (lane & i) ? w - v : w + v;
+    }
+    tile[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ushort p = tid/256*256 + tid%8*32 + tid/8%32;
+    v = tile[p];
+    FOR_UNROLL (ushort i = 1; i < 8; i *= 2) {
+        const float4 w = simd_shuffle_xor(v, i);
+        v = (lane & i) ? w - v : w + v;
+    }
+    tile[p] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return tile[tid];
+}
+
+inline float4 tq1_recurrent_gate(
+        device const float4 * x, device const float4 * y,
+        float4 gain, uint pos, float eps, ushort lane) {
+    const float4 a = x[pos];
+    const float4 z = y[pos];
+    const float scale = 1.0f/sqrt(simd_sum(dot(a, a))/128.0f + eps);
+    const float4 scaled = simd_shuffle(a*scale, lane);
+    const float4 norm = simd_shuffle(scaled*gain, lane);
+    const float4 gate = simd_shuffle(z/(1.0f + exp(-z)), lane);
+    return (norm*gate)*(1.0f/32.0f);
+}
+
+inline float tq1_abs_max4(float4 x) {
+    const float2 m = max(abs(x.xy), abs(x.zw));
+    return max(m.x, m.y);
+}
+
+// Produce four adjacent Q8 blocks for eight tokens. Keeping the signed
+// transform here avoids a separate pass over 6,144 floats per token.
+template<bool save>
+kernel void kernel_tq1_lut_recurrent(
+        device const float4 * x,
+        device const float4 * gain,
+        device const float4 * y,
+        device const float4 * signs,
+        device uint4 * dst,
+        constant float & eps,
+        device const float4 * key,
+        device const float4 * val,
+        device const float4 * g,
+        device const float4 * beta,
+        device float4 * pk,
+        device float4 * pv,
+        device float4 * pg,
+        device float4 * pb,
+        constant uint2 & info,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint head = group.x*8 + sg%8;
+    const uint pos = (head/3 + (head%3)*16)*32 + lane;
+    const uint first = group.y*8 + 2*(tid/256);
+    const uint even = min(first, info.y - 1);
+    const uint odd  = min(first + 1, info.y - 1);
+    const float4 weight = gain[lane];
+    const float4 sign = signs[group.x*256 + tid%256];
+    threadgroup float4 tile[1024];
+    threadgroup float2 peaks[32];
+
+    float4 a = tq1_recurrent_gate(x, y, weight, pos + even*1536, eps, lane);
+    a = tq1_fwht_channels(a, tile, tid, lane)*sign;
+    float4 b = tq1_recurrent_gate(x, y, weight, pos + odd*1536, eps, lane);
+    b = tq1_fwht_channels(b, tile, tid, lane)*sign;
+
+    // Each block spans two heads in the restored order.
+    const float2 peak = simd_max(float2(tq1_abs_max4(a), tq1_abs_max4(b)));
+    if (lane == 0) {
+        peaks[sg] = peak;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float2 m = max(peak, peaks[sg^1]);
+    const float2 s = select(float2(0), 127.0f/m, m != 0.0f);
+    threadgroup uint4 * q = (threadgroup uint4 *) tile;
+    q[tid] = uint4(int4(rint(a*s.x))) + (uint4(int4(rint(b*s.y))) << 16);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 512) {
+        const ushort ib = tid/128;
+        const ushort pair = tid%128;
+        float4 s0 = 0.0f;
+        float4 s1 = 0.0f;
+        if (pair == 0) {
+            FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+                const ushort i = 8*j + ib*2;
+                const float2 d = max(peaks[i], peaks[i + 1]);
+                const float2 norm = select(float2(0), 127.0f/d, d != 0.0f);
+                s0[j] = norm.x;
+                s1[j] = norm.y;
+            }
+        }
+        // Transpose from four adjacent channels to four token pairs.
+        const threadgroup uint2 * p = (threadgroup uint2 *) q + tid;
+        const uint2 v0 = p[0], v1 = p[512], v2 = p[1024], v3 = p[1536];
+        const uint4 lo = uint4(v0.x, v1.x, v2.x, v3.x);
+        const uint4 hi = uint4(v0.y, v1.y, v2.y, v3.y);
+        tq1_store_pairs(dst + ((group.y*6 + group.x)*4 + ib)*900, pair, lo, hi, s0, s1);
+    }
+
+    if (save) {
+        // The input views already start at the retained suffix. Distribute
+        // its writes independently of the eight-token projection tiles.
+        const uint stride = (info.y + 7)/8;
+        const uint i = group.x*256 + tid%256;
+        for (uint c = group.y + tid/256*stride; c < info.x; c += stride*4) {
+            if (i < 512) {
+                pk[c*512 + i] = key[c*512 + i];
+            }
+            pv[c*1536 + i] = val[c*2560 + i];
+            if (i < 12) {
+                pg[c*12 + i] = g[c*12 + i];
+                pb[c*12 + i] = beta[c*12 + i];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_tq1_lut_recurrent<false>) tq1_lut_recurrent_t;
+template [[host_name("kernel_tq1_lut_recurrent")]]      kernel tq1_lut_recurrent_t kernel_tq1_lut_recurrent<false>;
+template [[host_name("kernel_tq1_lut_recurrent_save")]] kernel tq1_lut_recurrent_t kernel_tq1_lut_recurrent<true>;
+
+kernel void kernel_tq1_lut_input(
+        device const float2 * x,
+        device uint4 * dst,
+        constant uint4 & shape,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint nb = shape.x;
+    const uint off = (group.y*8*nb + group.x)*128 + tid;
+    float4 even0, even1, odd0, odd1;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        // The final tile may have fewer than eight valid tokens.
+        // Duplicate the last input for inactive lanes and skip their stores.
+        const uint last = shape.z - group.y*8 - 1;
+        const float2 e = x[off + min(uint(2*j), last)*nb*128];
+        const float2 o = x[off + min(uint(2*j + 1), last)*nb*128];
+        even0[j] = e.x;
+        even1[j] = e.y;
+        odd0[j]  = o.x;
+        odd1[j]  = o.y;
+    }
+    threadgroup float4 mx[8];
+    const float4 local0 = simd_max(max(abs(even0), abs(even1)));
+    const float4 local1 = simd_max(max(abs(odd0), abs(odd1)));
+    if (lane == 0) {
+        mx[sg] = local0;
+        mx[4 + sg] = local1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 d0 = simd_max(mx[lane%4]);
+    const float4 d1 = simd_max(mx[4 + lane%4]);
+    const float4 s0 = select(float4(0), 127.0f/d0, d0 != 0.0f);
+    const float4 s1 = select(float4(0), 127.0f/d1, d1 != 0.0f);
+    const uint4 a = uint4(int4(rint(even0*s0))) + (uint4(int4(rint(odd0*s1))) << 16);
+    const uint4 b = uint4(int4(rint(even1*s0))) + (uint4(int4(rint(odd1*s1))) << 16);
+
+    tq1_store_pairs(dst + (group.y*nb + group.x)*900, tid, a, b, s0, s1);
+}
+
+// Pack a private SwiGLU or attention gate directly into the eight-token
+// lookup layout. Keep both the butterfly and quantization in the same
+// threadgroup so the full-width intermediate never goes to device memory.
+template<bool attention>
+inline float tq1_gate_sample(device const float * x, device const float * y, uint i, uint c, ushort lane) {
+    if (attention) {
+        const float z = y[c*12288 + (i/256)*512 + i%256];
+        const float gate = simd_shuffle(1.0f/(1.0f + exp(-z)), lane);
+        return x[c*6144 + i]*gate*(1.0f/32.0f);
+    }
+    const uint k = c*17408 + i;
+    const float a = x[k];
+    const float gate = a/(1.0f + exp(-a));
+    return gate*y[k]*(1.0f/32.0f);
+}
+
+template<bool attention>
+kernel void kernel_tq1_lut_gate(
+        device const float * x,
+        device const float * y,
+        device const float * signs,
+        device uint4 * dst,
+        constant uint4 & shape,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float4 tile[1024];
+    threadgroup float4 mx[64];
+    const uint idx = group.x*1024 + tid;
+    float4 a, b;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        const uint c = group.y*8 + 2*j;
+        a[j] = tq1_gate_sample<attention>(x, y, idx, min(c,     shape.z - 1), lane);
+        b[j] = tq1_gate_sample<attention>(x, y, idx, min(c + 1, shape.z - 1), lane);
+    }
+    const float4 even = tq1_fwht_tile(a, tile, tid, lane, sg)*signs[idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float4 odd = tq1_fwht_tile(b, tile, tid, lane, sg)*signs[idx];
+    const float4 local0 = simd_max(abs(even));
+    const float4 local1 = simd_max(abs(odd));
+    if (lane == 0) {
+        mx[sg] = local0;
+        mx[32 + sg] = local1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ushort j = sg/8*8 + lane%8;
+    const float4 d0 = simd_max(mx[j]);
+    const float4 d1 = simd_max(mx[32 + j]);
+    const float4 s0 = select(float4(0), 127.0f/d0, d0 != 0.0f);
+    const float4 s1 = select(float4(0), 127.0f/d1, d1 != 0.0f);
+    const uint4 lo = uint4(int4(rint(even*s0))) + (uint4(int4(rint(odd*s1))) << 16);
+    const uint4 hi = simd_shuffle_xor(lo, 1);
+    if (tid%2 == 0) {
+        dst += (group.y*shape.x + group.x*4 + tid/256)*900;
+        tq1_store_pairs(dst, tid%256/2, lo, hi, s0, s1);
+    }
+}
+
+typedef decltype(kernel_tq1_lut_gate<false>) kernel_tq1_lut_gate_t;
+template [[host_name("kernel_tq1_lut_swiglu")]] kernel kernel_tq1_lut_gate_t kernel_tq1_lut_gate<false>;
+template [[host_name("kernel_tq1_lut_attn")]]   kernel kernel_tq1_lut_gate_t kernel_tq1_lut_gate<true>;
+
+// Build 81 sums from 14 pair sums. Short blocks use every other
+// uint2 of an eight-position tile. Both paths alternate two tables.
+// The balanced layout has 40 duplicate slots and a fixed bias at 120.
+template<ushort stride, bool balanced, typename V>
+inline void tq1_fill_lut(device const V * input,
+        threadgroup V (&table)[8][balanced ? 121 : 81], ushort step, ushort tid) {
+    constexpr ushort span = balanced ? 64 : 128;
+    constexpr ushort count = balanced ? 40 : 41;
+    const ushort lane = tid%span;
+    if (lane < count) {
+        FOR_UNROLL (short j = 0; j < span/32; ++j) {
+            const ushort sub = balanced ? 4*j + tid/64 : j + tid/128*4;
+            const ushort off = (step + sub)*14;
+            const ushort neg = balanced ? 79 - lane : 80 - lane;
+            // Sign reversal maps each biased sum to 1016 minus that
+            // sum, with no borrow between the two halves.
+            const V v = input[(off + lane%9)*stride] + input[(off + 9 + lane/9)*stride];
+            table[sub][lane] = v;
+            if (balanced) {
+                table[sub][80 + tq1_lut_peer(lane)] = v;
+            }
+            table[sub][neg] = V(1016u*0x10001u) - v;
+        }
+    }
+}
+
+template<bool balanced, typename V>
+inline void tq1_add_lut(thread uint (&pack)[8], threadgroup V (&table)[8][balanced ? 121 : 81], thread V (&sum)[4]) {
+    FOR_UNROLL (short i = 0; i < 7; ++i) {
+        pack[7] |= (pack[i] >> 28) << (4*i);
+    }
+    constexpr bool by_table = balanced && sizeof(V) == sizeof(uint4);
+    FOR_UNROLL (short k = 0; k < 32; ++k) {
+        const short r = by_table ? k%4 : k/8;
+        const short j = by_table ? k/4 : k%8;
+        const uint index = (pack[2*r + j/4] >> (7*(j%4))) & 127u;
+        sum[r] += table[j][index];
+    }
+}
+
+// A threadgroup shares the same eight-token tables across 1024 rows.
+// Two pairs of trits form an 81-way index. The integer dot product uses
+// shifts, masks, table reads and additions. Scale once per 256 inputs.
+template<bool balanced>
+[[max_total_threads_per_threadgroup(512)]]
+kernel void kernel_tq1_lut4_8_impl(
+        device const uint * codes,
+        device const uint4 * input,
+        device float * dst,
+        constant uint4 & shape,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const uint nb = shape.x;
+    const uint rows = shape.y;
+    const uint tile = shape.w ? group.y : group.x/4;
+    const uint unit = shape.w ? group.x : group.y*4 + group.x%4;
+    if (unit*8 >= shape.z) {
+        return;
+    }
+    const ushort lane = tid%128;
+    const ushort part = tid/128;
+    const uint row = tile*1024 + part*512 + lane;
+    device const half * scales = (device const half *) (codes + rows*nb*14) + row;
+    codes += tile*nb*14*1024 + tid;
+    input += unit*nb*900;
+
+    threadgroup uint4 table[2][8][balanced ? 121 : 81];
+    if (balanced && tid < 16) {
+        table[tid/8][tid%8][120] = uint4(508u*0x10001u);
+    }
+    float4 even[4] = {};
+    float4 odd[4] = {};
+    for (uint ib = 0; ib < nb; ++ib) {
+        uint4 sum[4] = {};
+        #pragma unroll 1
+        for (short step = 0; step < 64; step += 8) {
+            const ushort buf = step/8%2;
+            tq1_fill_lut<1, balanced>(input, table[buf], step, tid);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint pack[8] = {};
+            FOR_UNROLL (short i = 0; i < 7; ++i) {
+                pack[i] = codes[(step/8*7 + i)*256];
+            }
+            tq1_add_lut<balanced>(pack, table[buf], sum);
+        }
+        const float4 s0 = as_type<float4>(input[896]);
+        const float4 s1 = as_type<float4>(input[897]);
+        FOR_UNROLL (short r = 0; r < 4; ++r) {
+            const int4 lo = int4(sum[r] & 65535u) - 32512;
+            const int4 hi = int4(sum[r] >> 16) - 32512;
+            const float wd = float(scales[r*128]);
+            even[r] += float4(lo)*(wd*s0);
+            odd[r]  += float4(hi)*(wd*s1);
+        }
+        codes += 14*1024;
+        input += 900;
+        scales += rows;
+    }
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            const uint token = unit*8 + 2*j;
+            if (token < shape.z) {
+                dst[token*rows + row + r*128] = even[r][j];
+            }
+            if (token + 1 < shape.z) {
+                dst[(token + 1)*rows + row + r*128] = odd[r][j];
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_tq1_lut4_8_impl<false>) tq1_lut4_8_t;
+template [[host_name("kernel_tq1_lut4_8")]] kernel tq1_lut4_8_t kernel_tq1_lut4_8_impl<false>;
+template [[host_name("kernel_tq1_lut4_8_balanced")]] kernel tq1_lut4_8_t kernel_tq1_lut4_8_impl<true>;
+
+// A short prompt has too few token tiles to fill the GPU. Let groups
+// process independent 256-channel blocks and store exact integer sums.
+// The second pass scales those sums in the same order as the long kernel.
+template<bool balanced>
+[[max_total_threads_per_threadgroup(balanced ? 768 : 1024)]]
+kernel void kernel_tq1_lut4_blocks_impl(
+        device const uint * codes,
+        device const uint2 * input,
+        device uint2 * partials,
+        constant uint4 & shape,
+        uint3 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const uint nb = shape.x;
+    const uint rows = shape.y;
+    const uint unit = group.x;
+    const uint tile = group.y;
+    const uint ib = group.z;
+    const ushort lane = tid%128;
+    const ushort part = tid/128;
+    const uint row = tile*1024 + part*512 + lane;
+    input += (unit/2*nb + ib)*1800 + unit%2;
+    codes += (tile*nb + ib)*14*1024 + tid;
+    threadgroup uint2 table[2][8][balanced ? 121 : 81];
+    if (balanced && tid < 16) {
+        table[tid/8][tid%8][120] = uint2(508u*0x10001u);
+    }
+    uint2 sum[4] = {};
+    #pragma unroll 1
+    for (ushort step = 0; step < 8; ++step) {
+        uint pack[8] = {};
+        FOR_UNROLL (short i = 0; i < 7; ++i) {
+            pack[i] = codes[(step*7 + i)*256];
+        }
+        tq1_fill_lut<2, balanced>(input, table[step%2], step*8, tid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tq1_add_lut<balanced>(pack, table[step%2], sum);
+    }
+    FOR_UNROLL (short r = 0; r < 4; ++r) {
+        partials[(unit*nb + ib)*rows + row + r*128] = sum[r];
+    }
+}
+
+typedef decltype(kernel_tq1_lut4_blocks_impl<false>) tq1_lut4_blocks_t;
+template [[host_name("kernel_tq1_lut4_blocks")]] kernel tq1_lut4_blocks_t kernel_tq1_lut4_blocks_impl<false>;
+template [[host_name("kernel_tq1_lut4_blocks_balanced")]] kernel tq1_lut4_blocks_t kernel_tq1_lut4_blocks_impl<true>;
+
+kernel void kernel_tq1_lut4_reduce(
+        device const uint * codes,
+        device const uint2 * input,
+        device const uint2 * partials,
+        device float * dst,
+        constant uint4 & shape,
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint nb = shape.x;
+    const uint rows = shape.y;
+    const uint unit = gid.y;
+    const uint row = gid.x;
+    device const half * scales = (device const half *)(codes + nb*rows*14) + row;
+    input += unit/2*nb*1800 + unit%2;
+    partials += unit*nb*rows + row;
+    float2 even = 0.0f;
+    float2 odd = 0.0f;
+    #pragma unroll 4
+    for (uint ib = 0; ib < nb; ++ib) {
+        const uint2 v = partials[ib*rows];
+        const float d = float(scales[ib*rows]);
+        const float2 s0 = as_type<float2>(input[ib*1800 + 1792]);
+        const float2 s1 = as_type<float2>(input[ib*1800 + 1794]);
+        const float2 lo = float2(int2(v & 65535u) - 32512);
+        const float2 hi = float2(int2(v >> 16) - 32512);
+        even = fma(lo*s0, float2(d), even);
+        odd  = fma(hi*s1, float2(d), odd);
+    }
+    FOR_UNROLL (short j = 0; j < 2; ++j) {
+        const uint token = unit*4 + 2*j;
+        if (token < shape.z) {
+            dst[token*rows + row] = even[j];
+        }
+        if (token + 1 < shape.z) {
+            dst[(token + 1)*rows + row] = odd[j];
+        }
+    }
+}
+
+// Preserve the 32-channel partials of kernel_mul_mv_tq1_popcount. Compute
+// the 32 lane sums for two rows and four tokens, then combine adjacent
+// pairs as in the M1 Max SIMD sum. Keep one partial at each tree level.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void kernel_tq1_lut4_ordered(
+        device const uint * codes,
+        device const uint2 * input,
+        device float * dst,
+        constant uint4 & shape,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]]) {
+    const uint nb = shape.x;
+    const uint rows = shape.y;
+    const uint tile = shape.w ? group.y : group.x/4;
+    const uint unit = shape.w ? group.x : group.y*4 + group.x%4;
+    if (unit*4 >= shape.z) {
+        return;
+    }
+
+    const uint row = tile*512 + tid;
+    const uint parts = nb*rows*4;
+    const uint stride = nb/4;
+    const ushort idx = tid%128;
+    device const half * scales = (device const half *)(codes + rows*nb*14) + row;
+    // Each pair of groups reads the two halves of one eight-token tile.
+    input += unit/2*nb*1800 + unit%2;
+    threadgroup uint2 table[2][8][81];
+    float2 partials[5][2][2] = {};
+    float2 sum[2][2];
+
+    #pragma unroll 1
+    for (ushort branch = 0; branch < 32; ++branch) {
+        FOR_UNROLL (short r = 0; r < 2; ++r) {
+            sum[r][0] = float2(0);
+            sum[r][1] = float2(0);
+        }
+        #pragma unroll 1
+        for (uint pos = 0; pos < stride; ++pos) {
+            const uint ib = branch/8 + 4*pos;
+            const uint step = branch*stride + pos;
+            const ushort buf = step%2;
+            device const uint2 * src = input + ib*1800;
+            if (idx < 41) {
+                FOR_UNROLL (short j = 0; j < 4; ++j) {
+                    const ushort sub = j*2 + tid/128;
+                    const ushort off = (branch%8*8 + sub)*14;
+                    const uint2 v = src[(off + idx%9)*2] + src[(off + 9 + idx/9)*2];
+                    table[buf][sub][idx]      = v;
+                    table[buf][sub][80 - idx] = uint2(1016u*0x10001u) - v;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const float2 s0 = as_type<float2>(src[1792]);
+            const float2 s1 = as_type<float2>(src[1794]);
+            const uint ix = (tile*nb*8 + step)*256 + tid;
+            const uint2 a = ((device const uint2 *)codes)[ix];
+            const uint b = codes[2*parts + ix];
+            const uint top = ((device const ushort *)(codes + 3*parts))[ix];
+            const uint c = (a.x >> 28) | ((a.y >> 28) << 4) | ((b >> 28) << 8) | (top << 12);
+
+            FOR_UNROLL (short r = 0; r < 2; ++r) {
+                const uint2 w = r == 0 ? a : uint2(b, c);
+                const float d = float(scales[ib*rows + r*256]);
+                uint2 packed = 0;
+                FOR_UNROLL (short j = 0; j < 8; ++j) {
+                    packed += table[buf][j][(w[j/4] >> (7*(j%4))) & 127u];
+                }
+                // Eight table entries contribute a bias of 8*508 per token.
+                sum[r][0] += float2(int2(packed & 65535u) - 4064)*(d*s0);
+                sum[r][1] += float2(int2(packed >> 16) - 4064)*(d*s1);
+            }
+        }
+        FOR_UNROLL (ushort level = 0; level < 5; ++level) {
+            if ((branch & (1u << level)) == 0) {
+                FOR_UNROLL (short r = 0; r < 2; ++r) {
+                    partials[level][r][0] = sum[r][0];
+                    partials[level][r][1] = sum[r][1];
+                }
+                break;
+            }
+            // Multiplication by one is exact. An explicit fma makes each
+            // pairwise sum a single rounding step in the decoder's tree.
+            FOR_UNROLL (short r = 0; r < 2; ++r) {
+                sum[r][0] = fma(float2(1.0f), partials[level][r][0], sum[r][0]);
+                sum[r][1] = fma(float2(1.0f), partials[level][r][1], sum[r][1]);
+            }
+        }
+    }
+    FOR_UNROLL (short r = 0; r < 2; ++r) {
+        FOR_UNROLL (short j = 0; j < 2; ++j) {
+            const uint token = unit*4 + 2*j;
+            if (token < shape.z) {
+                dst[token*rows + row + r*256] = sum[r][0][j];
+            }
+            if (token + 1 < shape.z) {
+                dst[(token + 1)*rows + row + r*256] = sum[r][1][j];
+            }
+        }
+    }
+}

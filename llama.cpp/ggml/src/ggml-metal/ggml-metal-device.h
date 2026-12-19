@@ -80,6 +80,8 @@ void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder);
 
 void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_metal_pipeline_with_params pipeline);
 
+// The caller owns the shared reference and releases it after submitting the graph.
+void ggml_metal_encoder_share_tq1_scratch(ggml_metal_encoder_t enc, struct ggml_metal_buffer_id * scratch);
 struct ggml_metal_buffer_id ggml_metal_encoder_tq1_scratch(ggml_metal_encoder_t enc, size_t size);
 void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx);
@@ -377,11 +379,56 @@ bool   ggml_metal_buffer_cpy_tensor   (ggml_metal_buffer_t buf, const struct ggm
 bool   ggml_metal_buffer_cpy_tensor_n (ggml_metal_buffer_t buf, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors);
 void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
 
+// Short prompts use parallel block sums in the fast lookup path.
+#define GGML_METAL_TQ1_LUT_MIN_COLS     24
+#define GGML_METAL_TQ1_BLOCK_MIN_COLS    4
+#define GGML_METAL_TQ1_BLOCK_MAX_COLS   48
+
+// Fixed for the lifetime of the process, including the weight cache.
+bool ggml_metal_tq1_ordered(void);
+bool ggml_metal_tq1_fast_lookup(void);
+
+// Base layout before any optional reordering of immutable weights.
+// Shape and type are checked by the projection before calling this.
+struct ggml_metal_pack_layout {
+    const char * name;
+    size_t size;
+    uint32_t grid;
+};
+
+static inline struct ggml_metal_pack_layout ggml_metal_weight_layout(
+        uint32_t blocks, uint32_t rows, bool head, bool lookup) {
+    struct ggml_metal_pack_layout layout;
+    if (head) {
+        layout.name = "kernel_q3_K_pack_weights";
+        layout.size = (size_t) blocks*(112 + sizeof(ggml_fp16_t));
+        layout.grid = (blocks + 15)/16;
+    } else if (lookup) {
+        // 64 seven-bit indices and the half scale per 256 trits.
+        const bool ordered = ggml_metal_tq1_ordered();
+        layout.name = ordered ? "kernel_tq1_ordered_weights" : "kernel_tq1_lut_weights";
+        layout.size = (size_t) blocks*(56 + sizeof(ggml_fp16_t));
+        layout.grid = blocks/(ordered ? 512 : 256);
+    } else {
+        // Each threadgroup packs 32 five-row groups.
+        const uint32_t groups = (blocks/rows)*((rows + 4)/5);
+        layout.name = "kernel_tq1_pack_weights";
+        layout.size = (size_t) groups*(256 + 5*sizeof(ggml_fp16_t));
+        layout.grid = (groups + 31)/32;
+    }
+    return layout;
+}
+
+struct ggml_metal_buffer_id ggml_metal_buffer_decode_weights(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
+struct ggml_metal_buffer_id ggml_metal_buffer_lut_weights(
+        ggml_metal_buffer_t buf, const struct ggml_tensor * t, bool balance);
+struct ggml_metal_buffer_id ggml_metal_buffer_short_weights(
+        ggml_metal_buffer_t buf, const struct ggml_tensor * t, const struct ggml_cgraph * graph);
+
 // finds the Metal buffer that contains the tensor data on the GPU device
 // the assumption is that there is 1-to-1 mapping between the host and device memory buffers, so we can find the
 // Metal buffer based on the host memory pointer
 //
-struct ggml_metal_buffer_id ggml_metal_buffer_decode_weights(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
 
 #ifdef __cplusplus
