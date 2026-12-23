@@ -1,41 +1,43 @@
-# Loyal 6GB on Apple Silicon
+# ternaries
 
-**English** · [한국어](README.ko.md)
+**Three values. Fewer bits. Faster local AI.**
 
-[Pack-of-Pups setup](model/pack-of-pups/README.md) covers the separate v2 converter and bitwise MoE kernels. The benchmarks below are for Loyal 6GB.
+Fast bitwise inference for ternary LLMs on Apple Silicon. Powered by Metal, popcount, and packed ternary kernels.
 
-[Loyal Puli 30B](model/loyal-puli-30b/README.md) uses a separate converter and Metal popcount kernels. Based on Loyal Puli 30B by [Loyal](https://loyal.ai), converted to GGUF bit masks.
+**English** · [한국어](README.ko.md) · [Download for macOS arm64](https://github.com/Beomi/ternaries/releases/latest) · [Build from source](#build-and-run) · [Credits and licenses](#sources-and-licenses)
 
-https://github.com/user-attachments/assets/601463c0-63a2-4781-80ea-19d5349159f1
+ternaries uses and modifies [llama.cpp](https://github.com/ggml-org/llama.cpp) and its ggml backend under the [MIT license](LICENSE). Its [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) use masks to skip zero weights and flip signs for negative weights. For Loyal 6GB and Puli, population counts across activation bit planes give the integer dot product.
 
-The 2:44 intro shows how the engine decodes ternary weights with bitwise operations and how it compares with llama.cpp on M1 Max and M4 Pro ([MP4](media/loyal-6gb-metal-intro.mp4)).
+## Choose a model
 
-This llama.cpp fork runs [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f) on Apple Silicon. The Metal backend loads TQ1_0 weights from the original GGUF and supports four-trit lookup for prefill and bitwise population counts for single-token decoding.
+| Model and setup | GGUF size | Release launcher | Local port |
+|---|---:|---|---:|
+| [Loyal 6GB](#loyal-6gb) · original TQ1_0 GGUF | 6.16 GB | `./run-loyal.sh` | 18080 |
+| [Loyal Puli 30B](model/loyal-puli-30b/README.md) · dense ternary projections | 8.87 GB | `./run-puli.sh` | 18082 |
+| [Pack-of-Pups](model/pack-of-pups/README.md) · 8 of 256 experts per layer | 20.76 GB | `./run-pups.sh` | 18081 |
 
-[Compare the optimized code with the baseline](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...f34be98) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [M4 Pro data](benchmarks/m4-pro.json) · [M1 Max data](benchmarks/m1-max-nominal.json)
+Download the **arm64 tarball** and **SHA256SUMS** from the [latest release](https://github.com/Beomi/ternaries/releases/latest). Verify with `shasum -a 256 -c SHA256SUMS`, extract the archive, then follow the included README for your model. The launchers ship in the binary archive. Download weights separately. Puli and Pack-of-Pups need the included converters. GGUF size is disk usage, and inference needs additional memory.
 
-## Metal engine performance
+Based on Loyal Puli 30B by [Loyal](https://loyal.ai), converted to GGUF bit masks with Metal popcount kernels. See the [Puli license](https://huggingface.co/LoyalAI/Loyal-Puli-30B/blob/4050012f91e3fb088446b4938b4fbb3553564bc0/LICENSE-NAL.txt).
 
-On M4 Pro, this fork decoded **33.57 tokens/s** with the original Loyal GGUF. That is **3.69× (+269%)** versus the community Metal kernel and **4.24× (+324%)** versus llama.cpp with CPU fallback.
+## Performance on Apple M4 Pro
 
-| Chip · test (tokens/s) | This fork | Community Metal¹ | Original llama.cpp · CPU fallback |
-|---|---:|---:|---:|
-| M4 Pro · decode | **33.57**<br>(4.2x) | 9.09<br>(1.1x) | 7.92 |
-| M4 Pro · prefill | **126.56**<br>(2.7x) | 122.05<br>(2.6x) | 46.72 |
-| M1 Max · decode² | **43.83** | 14.68 | 4.59 |
-| M1 Max · prefill² | **241.53** | — | — |
+| Model · mode | Prefill (PP512) | Decode (TG128) |
+|---|---:|---:|
+| [Loyal 6GB](benchmarks/m4-pro.json) · FP16 prefill, popcount decode | 126.56 | 33.57 |
+| [Puli 30B](benchmarks/loyal-puli-m4-pro.json) · default | 129.79 | 23.62 |
+| Puli 30B · all projections bitwise | 43.36 | 19.26 |
+| [Pack-of-Pups](benchmarks/pack-of-pups-upstream-m4-pro.json) · default | 42.28 | 20.92 |
+| Pack-of-Pups · bitwise experts only | 228.92 | 34.95 |
 
-Parentheses show speed relative to original llama.cpp in the same row.
+All figures are tokens/s on a 48 GiB M4 Pro. PP512 processes a 512-token prompt. TG128 measures 128 single-token steps in a separate test. Loyal 6GB averages five runs from an earlier build. Puli and Pack-of-Pups average six runs each. The linked results include the test settings.
 
-¹ All M4 Pro builds used llama.cpp b12886 and the required Loyal patch. We measured decoding with TG128 and prefill with PP512, averaging five runs each without speculative decoding. [Community Metal](benchmarks/m4-pro-community.json) adds [Balint Kardos’s TQ1_0 patch](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f). [Original llama.cpp](benchmarks/llama-cpp-baseline.json) runs unsupported TQ1_0 operations on the CPU.
-
-² The [M1 Max results](benchmarks/m1-max-nominal.json) average five fresh processes per test with bitwise prefill enabled and the macOS thermal state at `nominal`. The earlier Metal and CPU measurements used 33 input and 24 output tokens, so their workloads differ from PP512 and TG128.
+- **Puli** defaults to tiled Metal prefill for longer prompts and popcount decoding. Set `GGML_METAL_PULI_ALL_BITS=1` to use bitwise kernels for every learned projection, including K/V and the output head.
+- **Pack-of-Pups** keeps routed experts bitwise in both modes. Set `GGML_METAL_PUPS_BIT_LINEAR=0` to use standard Metal kernels for the other projections. This was the faster mode in both tests.
 
 ## Build and run
 
-Use an Apple Silicon Mac with Xcode Command Line Tools, CMake, and Python 3. Install the Hugging Face CLI (`hf`) to download the model. Run these commands from the repository root.
-
-### 1. Build the engine
+Build once from the repository root on an Apple Silicon Mac with Xcode Command Line Tools, CMake and Python 3. Install the Hugging Face CLI (`hf`) to download weights.
 
 ```sh
 ./build.sh
@@ -43,9 +45,13 @@ python3 validation/check-penalties.py llama.cpp
 python3 validation/check-top-k.py llama.cpp
 ```
 
-[build.sh](build.sh) verifies the [web UI checksum](vendor/SHA256SUMS) and builds the Release binaries in `llama.cpp/build/bin/` with Metal, Accelerate, and native CPU optimizations. It also runs the sampler tests and the TQ1_0 tests on CPU and Metal.
+[build.sh](build.sh) checks the [web UI bundle](vendor/SHA256SUMS), builds the Release binaries in `llama.cpp/build/bin/` with Metal and Accelerate, and runs sampler and kernel tests. For the two converted models, continue with the [Puli converter](model/loyal-puli-30b/README.md#build-and-convert) or the [Pack-of-Pups converter](model/pack-of-pups/README.md#build-and-convert).
 
-### 2. Download and verify the model
+## Loyal 6GB
+
+This walkthrough uses [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f). The video, implementation notes and historical benchmarks below cover this model.
+
+### Download and verify the model
 
 ```sh
 hf download LoyalAI/loyal-6gb loyal-6gb.gguf --revision "$(cat model/REVISION)" --local-dir model
@@ -54,7 +60,7 @@ hf download LoyalAI/loyal-6gb loyal-6gb.gguf --revision "$(cat model/REVISION)" 
 
 The GGUF file is 6.16 GB. Allow additional memory for packed weights, the KV cache, recurrent state, and temporary buffers.
 
-### 3. Start the local server
+### Start the local server
 
 ```sh
 GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 GGML_METAL_TQ1_BIT_PREFILL=1 \
@@ -77,7 +83,32 @@ curl --noproxy '*' -fsS http://127.0.0.1:18080/v1/chat/completions \
 
 The example disables thinking for a short answer. To keep reasoning within a budget, replace the `chat_template_kwargs` field with `"reasoning_budget_tokens": 256` and raise `max_tokens` to leave room for the answer. The server reuses a common prompt prefix when a compatible state is available.
 
-## How the Metal backend works
+### Video walkthrough
+
+https://github.com/user-attachments/assets/601463c0-63a2-4781-80ea-19d5349159f1
+
+The 2:44 intro shows how the engine decodes ternary weights with bitwise operations and how it compares with llama.cpp on M1 Max and M4 Pro ([MP4](media/loyal-6gb-metal-intro.mp4)).
+
+[Compare the optimized code with the baseline](https://github.com/Beomi/ternaries/compare/5d1d395...f34be98) · [Metal kernels](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [Server](llama.cpp/tools/server) · [M4 Pro data](benchmarks/m4-pro.json) · [M1 Max data](benchmarks/m1-max-nominal.json)
+
+## Loyal 6GB benchmarks
+
+On M4 Pro, this fork decoded **33.57 tokens/s** with the original Loyal GGUF. That is **3.69× (+269%)** versus the community Metal kernel and **4.24× (+324%)** versus llama.cpp with CPU fallback.
+
+| Chip · test (tokens/s) | This fork | Community Metal¹ | llama.cpp b12886 · CPU fallback |
+|---|---:|---:|---:|
+| M4 Pro · decode | **33.57**<br>(4.2x) | 9.09<br>(1.1x) | 7.92 |
+| M4 Pro · prefill | **126.56**<br>(2.7x) | 122.05<br>(2.6x) | 46.72 |
+| M1 Max · decode² | **43.83** | 14.68 | 4.59 |
+| M1 Max · prefill² | **241.53** | — | — |
+
+Parentheses show speed relative to original llama.cpp in the same row.
+
+¹ All M4 Pro builds used llama.cpp b12886 and the required Loyal patch. We measured decoding with TG128 and prefill with PP512, averaging five runs each without speculative decoding. [Community Metal](benchmarks/m4-pro-community.json) adds [Balint Kardos’s TQ1_0 patch](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f). [Original llama.cpp](benchmarks/llama-cpp-baseline.json) runs unsupported TQ1_0 operations on the CPU.
+
+² The [M1 Max results](benchmarks/m1-max-nominal.json) average five fresh processes per test with bitwise prefill enabled and the macOS thermal state at `nominal`. The earlier Metal and CPU measurements used 33 input and 24 output tokens, so their workloads differ from PP512 and TG128.
+
+## How Loyal 6GB runs on Metal
 
 ### Weight packing
 
@@ -91,7 +122,7 @@ The kernel converts activations to symmetric 8-bit integers. AND masks out zero 
 
 The engine reuses the packed weights and the Q3_K output cache across single-token decoding and multi-token verification. It fuses parts of recurrent state storage, normalization, the Hadamard transform, and activation quantization. With optional DFlash2 drafting, Loyal verifies the proposed tokens.
 
-## Engine benchmark details
+## Loyal 6GB benchmark details
 
 The [M4 Pro](benchmarks/m4-pro.json) had a 20-core GPU and 48 GiB of unified memory. The [M1 Max](benchmarks/m1-max.json) had a 32-core GPU and 64 GiB.
 
@@ -278,7 +309,7 @@ We also tested [the build with only the required patch](benchmarks/llama-cpp-bas
 - **Mixed HTTP** 8.08 → 34.42 (4.26×, +326%)
 - **Short Python functions** 8.57 → 33.39 (3.89×, +289%)
 
-## Optional DFlash2 benchmarks
+## Loyal 6GB with DFlash2
 
 DFlash2 helped most on short Python functions. On the mixed workload it raised M4 Pro throughput from 34.42 to 39.23 tokens/s and reduced M1 Max throughput from 29.87 to 27.99 tokens/s.
 
@@ -299,14 +330,15 @@ Against M4 Pro’s own CPU fallback, drafting reached 4.85× (+385%) on mixed ta
 - **M4 Pro.** We alternated which mode ran first with prompt caching off. The target accepted 94.1% of draft tokens for short functions and 53.4% for mixed tasks (code 59.8%, math 58.2%, Korean 30.3%, English 36.3%). All 18 short requests per mode finished within 512 tokens each. Including prompt processing, they took 49.63 seconds with drafting off and 27.69 seconds with it on. Without the draft model loaded, a separate mixed run reached 34.40 tokens/s.
 - **M1 Max reasoning tests.** Two additional requests used all 2,048 tokens for reasoning and returned no answer text. Both produced answers with a 256-token reasoning budget.
 
-## Related guides
+## Related guides for Loyal 6GB
 
 - [macOS deployment with launchd, Tailscale, and optional DFlash2](deployment/README.md)
 - [Codex CLI and Claude Code setup](cli/README.md)
 
 ## Sources and licenses
 
-- The source snapshot comes from [ggml-org/llama.cpp b12886](https://github.com/ggml-org/llama.cpp/tree/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c) and retains its [MIT license](llama.cpp/LICENSE). It excludes upstream CI workflows and GGUF vocabulary fixtures. Builds from this repository display the fork’s Git commit hash.
-- The source already includes the model publisher’s [explicit post-transform patch](model/runtime/llama-cpp-explicit-post.patch). The repository also includes the [model license](model/LICENSE), pinned revision, and checksum.
+- **Code attribution** — This project includes source code from [ggml-org/llama.cpp b12886](https://github.com/ggml-org/llama.cpp/tree/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c) in [llama.cpp/](llama.cpp/). ternaries modifies the model loader and the ggml CPU and Metal backends, and adds model converters and validation tools.
+- **MIT license** — Copyright (c) 2023-2026 The ggml authors. [LICENSE](LICENSE) and [llama.cpp/LICENSE](llama.cpp/LICENSE) retain the full [upstream license](https://github.com/ggml-org/llama.cpp/blob/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c/LICENSE) and copyright notice.
+- **Model weights** — Each model has its own terms. See [Loyal 6GB](model/LICENSE), [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups/blob/0fd0bfd5114e9bb85a1423a2908c6eac22ccdc66/LICENSE) and [Loyal Puli 30B](https://huggingface.co/LoyalAI/Loyal-Puli-30B/blob/4050012f91e3fb088446b4938b4fbb3553564bc0/LICENSE-NAL.txt). The code includes the Loyal 6GB publisher’s [Hadamard patch](model/runtime/llama-cpp-explicit-post.patch).
 - The Metal implementation builds on Balint Kardos’s [PR 34953](https://github.com/ggml-org/llama.cpp/pull/34953) and [commit dc9a926](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f), with additional local optimizations and tests.
 - The verified static web UI bundle comes from [ggml-org/llama-ui](https://huggingface.co/buckets/ggml-org/llama-ui). The optional draft model comes from [z-lab/Qwen3.8-27B-DFlash2-GGUF](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/tree/2d9571f8ce46e151f61c6499c99dee6079e1d610).

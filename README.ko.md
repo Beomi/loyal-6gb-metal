@@ -1,41 +1,43 @@
-# Loyal 6GB on Apple Silicon
+# ternaries
 
-[English](README.md) · **한국어**
+**Three values. Fewer bits. Faster local AI.**
 
-[Pack-of-Pups 실행 안내](model/pack-of-pups/README.md#한국어)에서 전용 변환기와 비트 연산 MoE 커널 사용법을 확인할 수 있습니다. 아래 벤치마크는 Loyal 6GB 기준입니다.
+Apple Silicon에서 삼진 언어 모델을 실행하는 추론 엔진입니다. 압축된 삼진 가중치를 Metal 커널에서 비트 연산과 popcount로 처리합니다.
 
-[Loyal Puli 30B 실행 안내](model/loyal-puli-30b/README.md#한국어)에도 전용 변환기와 Metal popcount 사용법을 정리했습니다. Based on Loyal Puli 30B by [Loyal](https://loyal.ai). GGUF 비트 마스크로 변환했습니다.
+[English](README.md) · **한국어** · [macOS arm64 다운로드](https://github.com/Beomi/ternaries/releases/latest) · [소스 빌드](#빌드와-실행) · [출처와 라이선스](#출처와-라이선스)
 
-https://github.com/user-attachments/assets/601463c0-63a2-4781-80ea-19d5349159f1
+ternaries는 [llama.cpp](https://github.com/ggml-org/llama.cpp)와 그 안의 ggml 백엔드 코드를 [MIT 라이선스](LICENSE)에 따라 사용하고 수정했습니다. [Metal 커널](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal)은 비트 마스크로 가중치가 0인 항을 제외하고 음수인 항의 부호를 바꿉니다. Loyal 6GB와 Puli는 활성값을 비트별로 나눠 popcount로 정수 내적을 계산합니다.
 
-2분 44초 분량의 영어 소개 영상입니다. 비트 연산으로 삼진 가중치를 디코딩하는 방식과 M1 Max·M4 Pro에서 llama.cpp와 비교한 속도를 설명합니다 ([MP4](media/loyal-6gb-metal-intro.mp4)).
+## 모델 선택
 
-[LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f)를 Apple Silicon에서 실행하는 llama.cpp 포크입니다. Metal 백엔드는 원본 GGUF의 TQ1_0 삼진 가중치를 읽습니다. 프리필은 삼진 가중치 4개씩 조회하는 방식으로, 한 토큰씩 생성할 때는 비트 연산과 popcount로 내적을 계산할 수 있습니다.
+| 모델과 실행 가이드 | GGUF 크기 | 릴리즈 실행 스크립트 | 로컬 포트 |
+|---|---:|---|---:|
+| [Loyal 6GB](#loyal-6gb) · 원본 TQ1_0 GGUF | 6.16 GB | `./run-loyal.sh` | 18080 |
+| [Loyal Puli 30B](model/loyal-puli-30b/README.md#한국어) · 삼진 가중치를 쓰는 밀집 모델 | 8.87 GB | `./run-puli.sh` | 18082 |
+| [Pack-of-Pups](model/pack-of-pups/README.md#한국어) · 층마다 전문가 256개 중 8개 사용 | 20.76 GB | `./run-pups.sh` | 18081 |
 
-[기준 소스와 최적화 코드 비교](https://github.com/Beomi/loyal-6gb-metal/compare/5d1d395...f34be98) · [Metal 커널](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [서버](llama.cpp/tools/server) · [M4 Pro 측정 기록](benchmarks/m4-pro.json) · [M1 Max 측정 기록](benchmarks/m1-max-nominal.json)
+[최신 릴리즈](https://github.com/Beomi/ternaries/releases/latest)에서 **arm64 압축 파일**과 **SHA256SUMS**를 내려받으세요. 같은 디렉터리에서 `shasum -a 256 -c SHA256SUMS`로 검증한 뒤 압축을 풀고 동봉된 `README.ko.md`를 따라 실행하세요. 위 스크립트는 바이너리 패키지에 들어 있습니다. 가중치는 별도로 받으며 Puli와 Pack-of-Pups는 동봉된 변환기를 사용합니다. GGUF 크기는 디스크 사용량이며 실행 시 추가 메모리가 필요합니다.
 
-## Metal 엔진 성능
+Based on Loyal Puli 30B by [Loyal](https://loyal.ai). Puli 가중치를 GGUF 비트 마스크 형식으로 변환하고 Metal popcount 커널을 적용했습니다. [Puli 라이선스](https://huggingface.co/LoyalAI/Loyal-Puli-30B/blob/4050012f91e3fb088446b4938b4fbb3553564bc0/LICENSE-NAL.txt)
 
-M4 Pro에서 이 포크는 원본 Loyal GGUF로 **초당 33.57토큰**을 생성했습니다. 커뮤니티 Metal 커널 대비 **3.69배 (+269%)**, CPU 폴백을 사용하는 원본 llama.cpp 대비 **4.24배 (+324%)**입니다.
+## Apple M4 Pro 성능
 
-| 기기 · 측정 항목 (토큰/초) | 이 포크 | 커뮤니티 Metal¹ | 원본 llama.cpp · CPU 폴백 |
-|---|---:|---:|---:|
-| M4 Pro · 디코드 | **33.57**<br>(4.2x) | 9.09<br>(1.1x) | 7.92 |
-| M4 Pro · 프롬프트 처리 | **126.56**<br>(2.7x) | 122.05<br>(2.6x) | 46.72 |
-| M1 Max · 디코드² | **43.83** | 14.68 | 4.59 |
-| M1 Max · 프롬프트 처리² | **241.53** | — | — |
+| 모델 · 설정 | 프리필 (PP512) | 생성 (TG128) |
+|---|---:|---:|
+| [Loyal 6GB](benchmarks/m4-pro.json) · FP16 프리필, popcount 생성 | 126.56 | 33.57 |
+| [Puli 30B](benchmarks/loyal-puli-m4-pro.json) · 기본 설정 | 129.79 | 23.62 |
+| Puli 30B · 전체 투영층 비트 연산 | 43.36 | 19.26 |
+| [Pack-of-Pups](benchmarks/pack-of-pups-upstream-m4-pro.json) · 기본 설정 | 42.28 | 20.92 |
+| Pack-of-Pups · 삼진 전문가만 비트 연산 | 228.92 | 34.95 |
 
-괄호 안은 같은 행의 원본 llama.cpp 대비 속도 배수입니다.
+48 GiB M4 Pro에서 측정한 초당 토큰 수입니다. PP512는 512토큰 프롬프트를 처리하고, TG128은 별도 테스트에서 한 토큰씩 128번 생성합니다. Loyal 6GB는 이전 빌드의 5회 평균이며, Puli와 Pack-of-Pups는 각각 6회 평균입니다. 모델 이름을 누르면 측정 조건과 원시 데이터를 볼 수 있습니다.
 
-¹ M4 Pro에서는 세 빌드 모두 llama.cpp b12886에 Loyal 필수 패치를 적용하고 추측 디코딩을 껐습니다. 디코드는 TG128, 프롬프트 처리는 PP512로 각각 5회 측정한 평균입니다. [커뮤니티 Metal 빌드](benchmarks/m4-pro-community.json)에는 [Balint Kardos의 TQ1_0 패치](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f)를 추가했습니다. [원본 llama.cpp](benchmarks/llama-cpp-baseline.json)는 Metal에서 지원하지 않는 TQ1_0 연산을 CPU에서 처리합니다.
-
-² [M1 Max 측정값](benchmarks/m1-max-nominal.json)은 비트 프리필을 켜고 macOS 열 상태가 `nominal`일 때 PP512와 TG128을 각각 새 프로세스에서 5회 측정한 평균입니다. 이전 Metal 커널과 CPU 폴백은 입력 33토큰, 출력 24토큰으로 측정해 조건이 다릅니다.
+- **Puli**는 기본 설정에서 긴 프롬프트를 Metal 행렬 커널로 처리하고 생성에는 popcount를 사용합니다. K/V와 출력 헤드를 포함한 모든 투영층에서 비트 연산을 쓰려면 `GGML_METAL_PULI_ALL_BITS=1`을 설정하세요.
+- **Pack-of-Pups**는 두 설정 모두 삼진 전문가에 비트 연산을 사용합니다. `GGML_METAL_PUPS_BIT_LINEAR=0`을 설정하면 나머지 투영층에 일반 Metal 커널을 사용합니다. 이번 측정에서는 프리필과 생성 모두 이 설정이 더 빨랐습니다.
 
 ## 빌드와 실행
 
-Apple Silicon Mac에 Xcode Command Line Tools, CMake, Python 3가 필요합니다. 모델을 다운로드하려면 Hugging Face CLI(`hf`)를 설치하세요. 아래 명령은 저장소 최상위에서 실행합니다.
-
-### 1. 엔진 빌드
+Apple Silicon Mac에 Xcode Command Line Tools, CMake, Python 3를 준비하고 저장소 최상위에서 빌드하세요. 가중치를 받으려면 Hugging Face CLI(`hf`)가 필요합니다.
 
 ```sh
 ./build.sh
@@ -43,9 +45,13 @@ python3 validation/check-penalties.py llama.cpp
 python3 validation/check-top-k.py llama.cpp
 ```
 
-[build.sh](build.sh)는 [웹 UI 체크섬](vendor/SHA256SUMS)을 검증하고 Metal, Accelerate, 네이티브 CPU 최적화를 켜서 Release 모드로 빌드합니다. 실행 파일은 `llama.cpp/build/bin/`에 생성됩니다. 샘플러 검사와 CPU 및 Metal의 TQ1_0 검사도 실행합니다.
+[build.sh](build.sh)는 [웹 UI 체크섬](vendor/SHA256SUMS)을 검증하고 Metal과 Accelerate를 사용하는 Release 바이너리를 `llama.cpp/build/bin/`에 빌드한 뒤 샘플러와 커널을 검사합니다. 변환이 필요한 모델은 [Puli 변환 가이드](model/loyal-puli-30b/README.md#build-and-convert)나 [Pack-of-Pups 변환 가이드](model/pack-of-pups/README.md#build-and-convert)를 따라 진행하세요.
 
-### 2. 모델 다운로드와 검증
+## Loyal 6GB
+
+아래 실행 예제와 영상, 구현 설명, 이전 벤치마크는 모두 [LoyalAI/loyal-6gb](https://huggingface.co/LoyalAI/loyal-6gb/tree/0508997ee518ecf7372cddf59200c83a694ab27f)를 기준으로 합니다.
+
+### 모델 다운로드와 검증
 
 ```sh
 hf download LoyalAI/loyal-6gb loyal-6gb.gguf --revision "$(cat model/REVISION)" --local-dir model
@@ -54,7 +60,7 @@ hf download LoyalAI/loyal-6gb loyal-6gb.gguf --revision "$(cat model/REVISION)" 
 
 GGUF 파일 크기는 6.16GB입니다. 실행할 때는 변환한 가중치, KV 캐시, 순환 상태와 임시 버퍼를 위한 메모리가 추가로 필요합니다.
 
-### 3. 로컬 서버 실행
+### 로컬 서버 실행
 
 ```sh
 GGML_METAL_TQ1_POPCOUNT=1 GGML_METAL_TQ1_VERIFY=1 GGML_METAL_TQ1_BIT_PREFILL=1 \
@@ -77,7 +83,32 @@ curl --noproxy '*' -fsS http://127.0.0.1:18080/v1/chat/completions \
 
 위 예시는 짧은 답변을 받기 위해 추론을 끕니다. 추론 예산을 제한하려면 `chat_template_kwargs` 필드를 `"reasoning_budget_tokens": 256`으로 바꾸고 본문을 생성할 여유가 있도록 `max_tokens`를 늘리세요. 서버는 호환되는 상태가 남아 있으면 프롬프트의 공통 앞부분을 재사용합니다.
 
-## Metal 백엔드 동작 원리
+### 소개 영상
+
+https://github.com/user-attachments/assets/601463c0-63a2-4781-80ea-19d5349159f1
+
+2분 44초 분량의 영어 소개 영상입니다. 비트 연산으로 삼진 가중치를 디코딩하는 방식과 M1 Max·M4 Pro에서 llama.cpp와 비교한 속도를 설명합니다 ([MP4](media/loyal-6gb-metal-intro.mp4)).
+
+[기준 소스와 최적화 코드 비교](https://github.com/Beomi/ternaries/compare/5d1d395...f34be98) · [Metal 커널](llama.cpp/ggml/src/ggml-metal/kernels/mul_mv.metal) · [서버](llama.cpp/tools/server) · [M4 Pro 측정 기록](benchmarks/m4-pro.json) · [M1 Max 측정 기록](benchmarks/m1-max-nominal.json)
+
+## Loyal 6GB 벤치마크
+
+M4 Pro에서 이 포크는 원본 Loyal GGUF로 **초당 33.57토큰**을 생성했습니다. 커뮤니티 Metal 커널 대비 **3.69배 (+269%)**, CPU 폴백을 사용하는 원본 llama.cpp 대비 **4.24배 (+324%)**입니다.
+
+| 기기 · 측정 항목 (토큰/초) | 이 포크 | 커뮤니티 Metal¹ | llama.cpp b12886 · CPU 폴백 |
+|---|---:|---:|---:|
+| M4 Pro · 디코드 | **33.57**<br>(4.2x) | 9.09<br>(1.1x) | 7.92 |
+| M4 Pro · 프롬프트 처리 | **126.56**<br>(2.7x) | 122.05<br>(2.6x) | 46.72 |
+| M1 Max · 디코드² | **43.83** | 14.68 | 4.59 |
+| M1 Max · 프롬프트 처리² | **241.53** | — | — |
+
+괄호 안은 같은 행의 원본 llama.cpp 대비 속도 배수입니다.
+
+¹ M4 Pro에서는 세 빌드 모두 llama.cpp b12886에 Loyal 필수 패치를 적용하고 추측 디코딩을 껐습니다. 디코드는 TG128, 프롬프트 처리는 PP512로 각각 5회 측정한 평균입니다. [커뮤니티 Metal 빌드](benchmarks/m4-pro-community.json)에는 [Balint Kardos의 TQ1_0 패치](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f)를 추가했습니다. [원본 llama.cpp](benchmarks/llama-cpp-baseline.json)는 Metal에서 지원하지 않는 TQ1_0 연산을 CPU에서 처리합니다.
+
+² [M1 Max 측정값](benchmarks/m1-max-nominal.json)은 비트 프리필을 켜고 macOS 열 상태가 `nominal`일 때 PP512와 TG128을 각각 새 프로세스에서 5회 측정한 평균입니다. 이전 Metal 커널과 CPU 폴백은 입력 33토큰, 출력 24토큰으로 측정해 조건이 다릅니다.
+
+## Loyal 6GB의 Metal 연산
 
 ### 가중치 압축
 
@@ -91,7 +122,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:18080/v1/chat/completions \
 
 단일 토큰 디코드와 여러 후보를 검증하는 경로가 압축된 가중치와 Q3_K 출력 캐시를 공유합니다. 순환 상태 저장, 정규화, 아다마르 변환, 입력 양자화의 일부를 합쳤습니다. 선택적 DFlash2 초안 모델이 제안한 토큰은 Loyal이 검증합니다.
 
-## 엔진 측정 상세
+## Loyal 6GB 측정 상세
 
 [M4 Pro](benchmarks/m4-pro.json)는 20코어 GPU와 48GiB 통합 메모리, [M1 Max](benchmarks/m1-max.json)는 32코어 GPU와 64GiB 통합 메모리를 갖췄습니다.
 
@@ -278,7 +309,7 @@ M4 Pro에서 [필수 패치만 적용한 빌드](benchmarks/llama-cpp-baseline.j
 - **혼합 작업** 8.08 → 34.42 (4.26배, +326%)
 - **짧은 Python 함수** 8.57 → 33.39 (3.89배, +289%)
 
-## DFlash2 추가 측정 결과
+## Loyal 6GB와 DFlash2 측정 결과
 
 DFlash2의 효과는 짧은 Python 함수에서 가장 컸습니다. 혼합 작업에서는 M4 Pro가 34.42에서 39.23토큰/초로 빨라졌고, M1 Max는 29.87에서 27.99토큰/초로 느려졌습니다.
 
@@ -299,14 +330,15 @@ M4 Pro 자체 CPU 폴백 대비 DFlash2를 켠 속도는 혼합 작업에서 4.8
 - **M4 Pro.** 프롬프트 캐시를 끄고 작업마다 두 모드의 실행 순서를 바꿨습니다. 초안 토큰 채택률은 짧은 함수 94.1%, 혼합 작업 53.4%였습니다(코드 59.8%, 수학 58.2%, 한국어 30.3%, 영어 36.3%). 짧은 함수는 모드별 18건 모두 512토큰 이내에 생성을 마쳤습니다. 프롬프트 처리까지 포함한 총 소요 시간은 DFlash2를 끄면 49.63초, 켜면 27.69초였습니다. 초안 모델을 로드하지 않고 별도로 측정한 혼합 작업 속도는 34.40토큰/초였습니다.
 - **M1 Max 추론 테스트.** 별도로 추론을 켠 두 요청은 모두 2,048토큰을 추론에 쓰고 본문 없이 끝났습니다. 추론 예산을 256토큰으로 제한하자 두 요청 모두 답변을 생성했습니다.
 
-## 관련 가이드
+## Loyal 6GB 관련 가이드
 
 - [macOS 배포 가이드 (launchd, Tailscale, DFlash2)](deployment/README.ko.md)
 - [Codex CLI와 Claude Code 연동](cli/README.ko.md)
 
-## 출처
+## 출처와 라이선스
 
-- [ggml-org/llama.cpp b12886](https://github.com/ggml-org/llama.cpp/tree/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c)의 [MIT 라이선스](llama.cpp/LICENSE)를 유지한 소스 스냅샷입니다. 업스트림 CI 워크플로와 GGUF 어휘 테스트 파일은 제외했습니다. 이 저장소에서 빌드하면 포크의 Git 해시가 표시됩니다.
-- 모델 제작사의 [명시적 변환 패치](model/runtime/llama-cpp-explicit-post.patch)는 이미 코드에 반영되어 있습니다. [모델 라이선스](model/LICENSE)와 리비전 및 해시를 보관합니다.
+- **코드 출처** — 이 프로젝트는 [ggml-org/llama.cpp b12886](https://github.com/ggml-org/llama.cpp/tree/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c)의 소스 코드를 [llama.cpp/](llama.cpp/)에 포함합니다. ternaries는 모델 로더와 ggml의 CPU·Metal 백엔드를 수정하고 변환기와 검증 코드를 추가했습니다.
+- **MIT 라이선스** — Copyright (c) 2023-2026 The ggml authors. [원본 라이선스](https://github.com/ggml-org/llama.cpp/blob/1f1e6cb26a478c772d8d1c1d456f62ecd1a3be6c/LICENSE) 전문과 저작권 고지를 [LICENSE](LICENSE)와 [llama.cpp/LICENSE](llama.cpp/LICENSE)에 보존했습니다.
+- **모델 가중치** — 모델별 이용 조건은 [Loyal 6GB](model/LICENSE), [Pack-of-Pups](https://huggingface.co/LoyalAI/Pack-of-Pups/blob/0fd0bfd5114e9bb85a1423a2908c6eac22ccdc66/LICENSE), [Loyal Puli 30B](https://huggingface.co/LoyalAI/Loyal-Puli-30B/blob/4050012f91e3fb088446b4938b4fbb3553564bc0/LICENSE-NAL.txt)의 라이선스를 확인하세요. Loyal 6GB 제작사의 [Hadamard 변환 패치](model/runtime/llama-cpp-explicit-post.patch)도 코드에 반영했습니다.
 - Metal 작업은 Balint Kardos의 [PR 34953](https://github.com/ggml-org/llama.cpp/pull/34953)과 [dc9a926](https://github.com/ggml-org/llama.cpp/commit/dc9a926adee71938cdde1d440aef54778fc1cd3f)을 바탕으로 로컬 최적화와 검사를 추가했습니다.
 - 웹 UI는 [ggml-org/llama-ui](https://huggingface.co/buckets/ggml-org/llama-ui)의 검증된 정적 배포 파일입니다. 선택적 초안 모델은 [z-lab/Qwen3.8-27B-DFlash2-GGUF](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2-GGUF/tree/2d9571f8ce46e151f61c6499c99dee6079e1d610)에서 받습니다.
