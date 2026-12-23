@@ -272,6 +272,32 @@ static_assert(sizeof(block_q8_1) == 2*sizeof(ggml_half) + QK8_1, "wrong q8_1 blo
 // Ternary quantization
 //
 
+// Puli v2. Two 128-weight blocks share one row multiplier.
+#define PULI_GAINS 0.62f, 0.86f, 1.12f, 1.48f
+typedef struct {
+    uint32_t masks[16]; // low half: nonzero, high half: negative
+    uint32_t gains;     // two bits per 16 weights
+    uint8_t log_scale[2];
+    ggml_half d;
+} block_puli;
+static_assert(sizeof(block_puli) == 72, "wrong puli block size");
+
+// Pack-of-Pups v2. All fields are packed low bits first.
+#define PUPS_LEVELS -0.478715181350708f, -0.10835796594619751f, 0.3102559745311737f, 0.83894282579422f
+typedef struct {
+    uint8_t nz[32];
+    uint8_t neg[32];
+    uint8_t ratio[16]; // 2 bits per group of four
+    float d;
+} block_pups;
+static_assert(sizeof(block_pups) == 84, "wrong pups block size");
+
+typedef struct {
+    uint8_t trits[26]; // 128 trits, five per byte, padded at row end
+    ggml_half d;
+} block_pups_ple;
+static_assert(sizeof(block_pups_ple) == 28, "wrong pups ple block size");
+
 // 1.6875 bpw
 typedef struct {
     uint8_t qs[(QK_K - 4 * QK_K / 64) / 5]; // 5 elements per byte (3^5 = 243 < 256)

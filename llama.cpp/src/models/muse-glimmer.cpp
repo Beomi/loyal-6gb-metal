@@ -19,12 +19,34 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
+void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     tok_embd    = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD,  "weight"), {n_embd, n_vocab}, 0);
     output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, 0);
+
+    const bool puli = ml.ftype == LLAMA_FTYPE_MOSTLY_PULI;
+    auto add_rotation = [&](ggml_tensor * w, llm_tensor kind, int il = -1) {
+        if (!w || w->ne[0] % 512 != 0) {
+            throw std::runtime_error("invalid Puli projection width");
+        }
+        auto * d = create_tensor(tn(kind, "puli_d", il), {w->ne[0]}, TENSOR_NO_SCALE);
+        if (d->type != GGML_TYPE_F32) {
+            throw std::runtime_error("Puli channel multipliers must be F32");
+        }
+        hdmd.channel_scales.emplace(w, d);
+        auto & blocks = kind == LLM_TENSOR_TOKEN_EMBD ? hdmd.inverse_blocks : hdmd.weight_blocks;
+        blocks.emplace(w->name, 512);
+    };
+    if (puli) {
+        LLAMA_LOG_INFO("Based on Loyal Puli 30B by Loyal (https://loyal.ai) - GGUF bit-mask conversion\n");
+        if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("Puli rotations require layer splitting");
+        }
+        add_rotation(tok_embd, LLM_TENSOR_TOKEN_EMBD);
+        add_rotation(output, LLM_TENSOR_OUTPUT);
+    }
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -52,6 +74,16 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
         layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
         layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+        if (puli) {
+            add_rotation(layer.wq,        LLM_TENSOR_ATTN_Q,    i);
+            add_rotation(layer.wk,        LLM_TENSOR_ATTN_K,    i);
+            add_rotation(layer.wv,        LLM_TENSOR_ATTN_V,    i);
+            add_rotation(layer.wqkv_gate, LLM_TENSOR_ATTN_GATE, i);
+            add_rotation(layer.wo,        LLM_TENSOR_ATTN_OUT,  i);
+            add_rotation(layer.ffn_gate,  LLM_TENSOR_FFN_GATE,  i);
+            add_rotation(layer.ffn_up,    LLM_TENSOR_FFN_UP,    i);
+            add_rotation(layer.ffn_down,  LLM_TENSOR_FFN_DOWN,  i);
+        }
     }
 }
 

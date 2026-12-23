@@ -260,7 +260,10 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_PUPS    = 44, // Pack-of-Pups v2 experts (read only)
+        GGML_TYPE_PUPS_PLE = 45,
+        GGML_TYPE_PULI    = 46, // glimmer-ternary-v2
+        GGML_TYPE_COUNT   = 47,
     };
 
     // [TAG_GGML_PREC]
@@ -283,6 +286,7 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        GGML_HINT_BIT_SERIAL       = 2,
     };
 
     // model file types

@@ -2,6 +2,10 @@
 
 **English** · [한국어](README.ko.md)
 
+[Pack-of-Pups setup](model/pack-of-pups/README.md) covers the separate v2 converter and bitwise MoE kernels. The benchmarks below are for Loyal 6GB.
+
+[Loyal Puli 30B](model/loyal-puli-30b/README.md) uses a separate converter and Metal popcount kernels. Based on Loyal Puli 30B by [Loyal](https://loyal.ai), converted to GGUF bit masks.
+
 https://github.com/user-attachments/assets/601463c0-63a2-4781-80ea-19d5349159f1
 
 The 2:44 intro shows how the engine decodes ternary weights with bitwise operations and how it compares with llama.cpp on M1 Max and M4 Pro ([MP4](media/loyal-6gb-metal-intro.mp4)).

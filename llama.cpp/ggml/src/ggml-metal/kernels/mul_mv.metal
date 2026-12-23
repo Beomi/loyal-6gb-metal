@@ -1,5 +1,6 @@
 #include "common.h"
 #include "dequantize.h"
+
 // Q1_0 dot product: dot = d * (2 * Σ(yl[i] where bit=1) - sumy)
 inline float block_q_n_dot_y(device const block_q1_0 * qb_curr, float sumy, thread float * yl, int il) {
     device const uint8_t * qs = qb_curr->qs + il / 8;
@@ -4533,6 +4534,255 @@ typedef decltype(kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_disp<float, float>>>)
 
 typedef decltype(kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_4_disp<float, float>>>) kernel_mul_mv_id_4_t;
 
+// Pack 16 signed Q8 values into eight bit planes. One activation block is
+// shared by all output rows. The final scale stays in float.
+struct puli_activation {
+    ushort planes[8];
+    float scale;
+};
+
+kernel void kernel_puli_pack(
+        device const float * x,
+        device puli_activation * out,
+        constant uint & count,
+        uint i [[thread_position_in_grid]]) {
+    if (i >= count) return;
+    float peak = 0;
+    FOR_UNROLL (int j = 0; j < 16; ++j) {
+        peak = max(peak, abs(x[16*i+j]));
+    }
+    const float inv = peak > 0 ? 127.0f/peak : 0.0f;
+    ushort4 lo = 0, hi = 0;
+    FOR_UNROLL (int j = 0; j < 16; ++j) {
+        const ushort q = ushort(int(rint(x[16*i+j]*inv)));
+        const ushort4 bits = ushort4(q) >> ushort4(0, 1, 2, 3);
+        lo |= (bits & 1u) << j;
+        hi |= ((bits >> 4) & 1u) << j;
+    }
+    FOR_UNROLL (int j = 0; j < 4; ++j) {
+        out[i].planes[j] = lo[j];
+        out[i].planes[j+4] = hi[j];
+    }
+    out[i].scale = peak/127.0f;
+}
+
+// XOR complements each negative contribution. In two's complement ~x = -x-1,
+// so add one for every negative trit. The sign plane has weight -128.
+inline int puli_dot(uint mask, device const puli_activation & a) {
+    const ushort nz = ushort(mask), neg = ushort(mask >> 16) & nz;
+    int sum = popcount(neg);
+    FOR_UNROLL (int k = 0; k < 8; ++k) {
+        const int bits = popcount(ushort((a.planes[k] ^ neg) & nz));
+        sum += bits * (k == 7 ? -128 : (1 << k));
+    }
+    return sum;
+}
+
+template <uint N>
+kernel void kernel_puli_bits(
+        device const block_puli * w,
+        device const puli_activation * x,
+        device float * dst,
+        constant uint4 & shape,
+        uint2 pos [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint R = N == 1 ? 4 : 1;
+    const uint row = R*(4*pos.x + sg);
+    if (row >= shape.y) return;
+    float acc[R][N] = {};
+    for (uint i = lane; i < shape.x; i += 32) {
+        FOR_UNROLL (uint r = 0; r < R; ++r) {
+            device const block_puli & b = w[min(row+r,shape.y-1)*(shape.x/16)+i/16];
+            const uint g = i%16;
+            const uint mask = b.masks[g];
+            const float d = puli_scale(b, g);
+            FOR_UNROLL (uint j = 0; j < N; ++j) {
+                const uint token = min(N*pos.y+j, shape.z-1);
+                device const puli_activation & a = x[token*shape.x+i];
+                acc[r][j] += d * a.scale * float(puli_dot(mask, a));
+            }
+        }
+    }
+    FOR_UNROLL (uint r = 0; r < R; ++r) {
+        FOR_UNROLL (uint j = 0; j < N; ++j) {
+            const float sum = simd_sum(acc[r][j]);
+            if (!lane && row+r < shape.y && N*pos.y+j < shape.z) dst[(N*pos.y+j)*shape.y + row+r] = sum;
+        }
+    }
+}
+
+template [[host_name("kernel_puli_popcount")]]   kernel decltype(kernel_puli_bits<1>) kernel_puli_bits<1>;
+template [[host_name("kernel_puli_popcount_4")]] kernel decltype(kernel_puli_bits<4>) kernel_puli_bits<4>;
+
+// Evaluate a signed integer coefficient by shift-and-add. Q5_0 has an
+// inverted sign bit (offset binary), Q8_0 is already two's complement.
+template<int B>
+inline float puli_integer(uint q, float x) {
+    float sum = (q & (1u << (B-1))) ? -x : 0.0f;
+    FOR_UNROLL (int j = B-2; j >= 0; --j) {
+        sum = sum + sum + ((q & (1u << j)) ? x : 0.0f);
+    }
+    return sum;
+}
+
+inline float puli_group(device const block_q5_0 & b, device const char * x, ulong stride) {
+    float sum = 0;
+    FOR_UNROLL (uint k = 0; k < 16; ++k) {
+        const uint bits = b.qs[k];
+        const uint lo = ((~uint(b.qh[k/8]) >> (k%8)) & 1u) << 4;
+        const uint hi = ((~uint(b.qh[k/8+2]) >> (k%8)) & 1u) << 4;
+        sum += puli_integer<5>((bits & 15) | lo, *(device const float *)(x + k*stride));
+        sum += puli_integer<5>((bits >> 4) | hi, *(device const float *)(x + (k+16)*stride));
+    }
+    return sum * float(b.d);
+}
+
+inline float puli_group(device const block_q8_0 & b, device const char * x, ulong stride) {
+    float sum = 0;
+    FOR_UNROLL (uint k = 0; k < 32; ++k) {
+        sum += puli_integer<8>(uint(b.qs[k]), *(device const float *)(x + k*stride));
+    }
+    return sum * float(b.d);
+}
+
+template<typename T>
+kernel void kernel_puli_linear(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * weights,
+        device const char * input,
+        device float * dst,
+        uint2 pos [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = 4*pos.x+sg;
+    if (row >= uint(args.ne01)) return;
+    device const T * w = (device const T *)(weights + row*args.nb01);
+    const uint batch = pos.y/args.ne11;
+    device const char * x = input + (pos.y%args.ne11)*args.nb11 +
+        (batch%args.ne12)*args.nb12 + (batch/args.ne12)*args.nb13;
+    float acc = 0;
+    for (uint k = lane; k < uint(args.ne00)/32; k += 32) {
+        acc += puli_group(w[k], x + 32*k*args.nb10, args.nb10);
+    }
+    acc = simd_sum(acc);
+    if (!lane) dst[pos.y*args.ne01+row] = acc;
+}
+
+template [[host_name("kernel_puli_linear_q5")]] kernel decltype(kernel_puli_linear<block_q5_0>) kernel_puli_linear<block_q5_0>;
+template [[host_name("kernel_puli_linear_q8")]] kernel decltype(kernel_puli_linear<block_q8_0>) kernel_puli_linear<block_q8_0>;
+
+// Non-ternary Pack-of-Pups projections are BF16 values stored in F16/F32.
+// Evaluate the significand by doubling and adding, then apply the exponent.
+inline float bit_linear_term(float w, float x) {
+    const uint bits = as_type<uint>(w);
+    const int exponent = int((bits >> 23) & 255);
+    const float signed_x = as_type<float>(as_type<uint>(x) ^ (bits & 0x80000000u));
+    float sum = exponent ? signed_x : 0.0f;
+    #pragma unroll
+    for (int i = 22; i >= 16; --i) {
+        sum = sum + sum + ((bits & (1u << i)) ? signed_x : 0.0f);
+    }
+    // Keep any remaining fraction bits on higher-precision inputs.
+    int shift = max(exponent, 1) - 127 - 7;
+    if (bits & 65535u) {
+        for (int i = 15; i >= 0; --i) {
+            sum = sum + sum + ((bits & (1u << i)) ? signed_x : 0.0f);
+        }
+        shift -= 16;
+    }
+    return ldexp(sum, shift);
+}
+
+template<typename T, uint N>
+kernel void kernel_bit_linear(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * weights,
+        device const char * input,
+        device float * dst,
+        uint2 pos [[threadgroup_position_in_grid]],
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = 4*pos.x + sg;
+    if (row >= uint(args.ne01)) {
+        return;
+    }
+    device const T * w = (device const T *)(weights + row*args.nb01);
+    const uint count = args.ne1;
+    device const char * x[N];
+    float acc[N] = {};
+    #pragma unroll
+    for (uint j = 0; j < N; ++j) {
+        const uint token = min(N*pos.y + j, count-1);
+        const uint batch = token/args.ne11;
+        x[j] = input + (token%args.ne11)*args.nb11 +
+            (batch%args.ne12)*args.nb12 + (batch/args.ne12)*args.nb13;
+    }
+    for (uint k = lane; k < uint(args.ne00); k += 32) {
+        const float weight = float(w[k]);
+        #pragma unroll
+        for (uint j = 0; j < N; ++j) {
+            acc[j] += bit_linear_term(weight, *(device const float *)(x[j] + k*args.nb10));
+        }
+    }
+    #pragma unroll
+    for (uint j = 0; j < N; ++j) {
+        const float sum = simd_sum(acc[j]);
+        if (!lane && N*pos.y+j < count) {
+            dst[(N*pos.y+j)*args.ne01 + row] = sum;
+        }
+    }
+}
+
+template [[host_name("kernel_bit_linear_f16")]] kernel decltype(kernel_bit_linear<half, 1>) kernel_bit_linear<half, 1>;
+template [[host_name("kernel_bit_linear_f32")]] kernel decltype(kernel_bit_linear<float, 1>) kernel_bit_linear<float, 1>;
+template [[host_name("kernel_bit_linear_f16_4")]] kernel decltype(kernel_bit_linear<half, 4>) kernel_bit_linear<half, 4>;
+template [[host_name("kernel_bit_linear_f32_4")]] kernel decltype(kernel_bit_linear<float, 4>) kernel_bit_linear<float, 4>;
+
+// One SIMD group per routed output. Each lane owns two groups of four trits.
+// Mask the activation and flip its IEEE sign bit. Only scales need multiplies.
+inline float pups_sum4(float4 x, uint nz, uint neg, uint code) {
+    constexpr float levels[] = { PUPS_LEVELS };
+    const uint4 bits = uint4(1, 2, 4, 8);
+    const uint4 signs = select(uint4(0), uint4(0x80000000u), (bits & neg) != 0);
+    const float4 v = select(float4(0), as_type<float4>(as_type<uint4>(x) ^ signs), (bits & nz) != 0);
+    const float step = 1.0f + levels[code] * rsqrt(float(max(1u, popcount(nz & 15u))));
+    return ((v.x + v.y) + (v.z + v.w)) * step;
+}
+
+void pups_id(
+        ggml_metal_kargs_mul_mv args,
+        device const char * w,
+        device const char * x,
+        device char * dst,
+        threadgroup char *,
+        uint3 pos,
+        ushort,
+        ushort lane,
+        ushort sg) {
+    const uint row = FC_mul_mv_nsg*pos.x + sg;
+    if (row >= uint(args.ne01)) {
+        return;
+    }
+    device const block_pups * blocks = (device const block_pups *)(w + row*args.nb01);
+    device const packed_float4 * input = (device const packed_float4 *)x;
+    float acc = 0;
+    for (int b = 0; b < args.ne00/256; ++b) {
+        const uint nz = blocks[b].nz[lane];
+        const uint neg = blocks[b].neg[lane];
+        const uint codes = blocks[b].ratio[lane/2] >> (4*(lane%2));
+        const uint i = b*64 + 2*lane;
+        const float lo = pups_sum4(input[i], nz, neg, codes & 3);
+        const float hi = pups_sum4(input[i+1], nz >> 4, neg >> 4, (codes >> 2) & 3);
+        acc += (lo + hi)*blocks[b].d;
+    }
+    acc = simd_sum(acc);
+    if (!lane) {
+        ((device float *)dst)[row] = acc;
+    }
+}
+
+template [[host_name("kernel_mul_mv_id_pups_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<pups_id>;
 template [[host_name("kernel_mul_mv_id_f32_f32")]]     kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_disp<float, float>>>;
 template [[host_name("kernel_mul_mv_id_f16_f32")]]     kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_t_t_disp<half,  float>>>;
 #if defined(GGML_METAL_HAS_BF16)

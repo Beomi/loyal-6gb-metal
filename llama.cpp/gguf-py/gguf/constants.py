@@ -7538,6 +7538,9 @@ class GGMLQuantizationType(IntEnum):
     Q1_0    = 41
     Q2_0    = 42
     F8_E4M3 = 43
+    PUPS = 44
+    PUPS_PLE = 45
+    PULI = 46
 
 
 class ExpertGatingFuncType(IntEnum):
@@ -7595,6 +7598,8 @@ class LlamaFileType(IntEnum):
     MOSTLY_Q1_0          = 40  # except 1d tensors
     MOSTLY_Q2_0          = 41  # except 1d tensors
     MOSTLY_F8_E4M3       = 42  # except 1d tensors
+    MOSTLY_PUPS          = 43  # Pack-of-Pups v2
+    MOSTLY_PULI          = 44  # glimmer-ternary-v2
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -7782,6 +7787,9 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.F64:     (1, 8),
     GGMLQuantizationType.IQ1_M:   (256, QK_K // 8 + QK_K // 16  + QK_K // 32),
     GGMLQuantizationType.BF16:    (1, 2),
+    GGMLQuantizationType.PULI:    (256, 72),
+    GGMLQuantizationType.PUPS:    (256, 84),
+    GGMLQuantizationType.PUPS_PLE: (128, 28),
     GGMLQuantizationType.TQ1_0:   (256, 2 + 4 * 13),
     GGMLQuantizationType.TQ2_0:   (256, 2 + 64),
     GGMLQuantizationType.MXFP4:   (32, 1 + 16),

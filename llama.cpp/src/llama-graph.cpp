@@ -1795,7 +1795,9 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
         return cur;
     }
     const auto & t = it->second;
-    if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
+    // Puli's Q/K/V and gate/up share an input and rotation but have different channel scales.
+    const ggml_tensor * cache_key = hdmd->channel_scales.empty() ? t.rot : w;
+    if (ggml_tensor * x = res->get_hdmd_input(cur, cache_key)) {
         return x;
     }
     ggml_tensor * x = cur;
@@ -1814,7 +1816,7 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     if (t.signs && hdmd->signs_after) {
         x = ggml_mul(ctx0, x, t.signs); // explicit-post: W_f = W*H*D, so W*x = W_f*(D*(H*x))
     }
-    res->set_hdmd_input(cur, t.rot, x);
+    res->set_hdmd_input(cur, cache_key, x);
     return x;
 }
 
@@ -1873,6 +1875,20 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+
+    // Puli keeps the rotated K/V projections and output head in Q5_0 or Q8_0.
+    if (model.arch == LLM_ARCH_MUSE_GLIMMER && hdmd && !hdmd->channel_scales.empty() &&
+            (w->type == GGML_TYPE_Q5_0 || w->type == GGML_TYPE_Q8_0)) {
+        ggml_mul_mat_set_hint(res, GGML_HINT_BIT_SERIAL);
+    }
+
+    // The pack also has non-ternary projections (router, shared layers and output).
+    if (model.arch == LLM_ARCH_QWEN4EXP && model.per_layer_tok_embd &&
+            model.per_layer_tok_embd->type == GGML_TYPE_PUPS_PLE && ggml_is_matrix(w) &&
+            (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) &&
+            cur_mm->type == GGML_TYPE_F32 && !res->src[2] && !res->src[3]) {
+        ggml_mul_mat_set_hint(res, GGML_HINT_BIT_SERIAL);
+    }
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);

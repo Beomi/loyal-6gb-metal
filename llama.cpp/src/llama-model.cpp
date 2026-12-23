@@ -2255,6 +2255,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN3:
             case LLM_ARCH_QWEN3MOE:
             case LLM_ARCH_QWEN35:
+            case LLM_ARCH_QWEN4EXP:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
                 break;
@@ -2266,7 +2267,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // a folded weight W_f = W*D*H is the weight W with the +1/-1 signs D and the normalized block Hadamard H folded in
         // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
-        const auto is_foldable_weight = [](const std::string & name) {
+        const auto is_foldable_weight = [this](const std::string & name) {
+            if (arch == LLM_ARCH_QWEN4EXP && name.find("_exps.weight") == std::string::npos) {
+                return false; // only routed experts use the verified build_lora_mm_id path
+            }
             static const char * kinds[] = {
                 "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
@@ -2445,7 +2449,10 @@ void llama_model_base::load_tensors_hadamard() {
             }
 
             ggml_tensor * sign_tensor = nullptr;
-            if (!hdmd.sign_data.empty()) {
+            const auto channel = hdmd.channel_scales.find(weight);
+            if (channel != hdmd.channel_scales.end()) {
+                sign_tensor = channel->second;
+            } else if (!hdmd.sign_data.empty()) {
                 const uint32_t width = (uint32_t) weight->ne[0];
                 const auto sd = hdmd.sign_data.find(width);
                 if (sd == hdmd.sign_data.end()) {

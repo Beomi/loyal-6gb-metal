@@ -2,6 +2,10 @@
 
 [English](README.md) · **한국어**
 
+[Pack-of-Pups 실행 안내](model/pack-of-pups/README.md#한국어)에서 전용 변환기와 비트 연산 MoE 커널 사용법을 확인할 수 있습니다. 아래 벤치마크는 Loyal 6GB 기준입니다.
+
+[Loyal Puli 30B 실행 안내](model/loyal-puli-30b/README.md#한국어)에도 전용 변환기와 Metal popcount 사용법을 정리했습니다. Based on Loyal Puli 30B by [Loyal](https://loyal.ai). GGUF 비트 마스크로 변환했습니다.
+
 https://github.com/user-attachments/assets/601463c0-63a2-4781-80ea-19d5349159f1
 
 2분 44초 분량의 영어 소개 영상입니다. 비트 연산으로 삼진 가중치를 디코딩하는 방식과 M1 Max·M4 Pro에서 llama.cpp와 비교한 속도를 설명합니다 ([MP4](media/loyal-6gb-metal-intro.mp4)).

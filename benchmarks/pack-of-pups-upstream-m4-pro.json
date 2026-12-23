@@ -1,0 +1,498 @@
+{
+  "model": "LoyalAI/Pack-of-Pups",
+  "revision": "0fd0bfd5114e9bb85a1423a2908c6eac22ccdc66",
+  "device": "Apple M4 Pro, 48 GiB",
+  "upstream": "15dd768f9eafca0a24d9e2e063876d8034019a57",
+  "fork_base": "fde84461ed090fce3ce7b5b6fceaf2cf22313eae",
+  "fork_build": "Working tree with Pack-of-Pups v2 support",
+  "build": "Release, AppleClang, Metal embedded, native CPU, Accelerate, static",
+  "direct_upstream_load": "Rejected PUPS type 44 in blk.0.ffn_gate_up_exps.weight",
+  "common_file": "Same PUPS v2 checkpoint. Reconstructed folded experts including their 4-weight corrections, then quantized with quantize_row_q4_K_ref. PLE recoded with Q4_0 digits 7/8/9 and original FP16 row scales. Same remaining weights and FWHT metadata.",
+  "sampled_expert_relative_rmse": 0.04271074,
+  "sample_method": "sqrt(sum(error^2)/sum(reference^2)) in the folded domain. One 256-weight block every 241 blocks, restarting every 32768 blocks for each tensor.",
+  "modes": {
+    "upstream": "Upstream master, common GGUF",
+    "fork": "Fork, same common GGUF",
+    "bit": "Fork, PUPS v2, GGML_METAL_PUPS_BIT_LINEAR=1 (default)",
+    "mixed": "Fork, PUPS v2, GGML_METAL_PUPS_BIT_LINEAR=0"
+  },
+  "file_bytes": {
+    "common": 35346837344,
+    "pups": 20756932768
+  },
+  "common_weights": {
+    "experts": "Q4_K",
+    "ngram_table": "Q4_0",
+    "other": "unchanged",
+    "projections_with_fwht": 80
+  },
+  "notes": [
+    "The custom PUPS formats and the common GGUF do not have identical numerics.",
+    "Both runners used all 41 offloadable layers on Metal and lazy n-gram tables. Model file sizes are not resident memory measurements.",
+    "A shallow checkout yields an upstream build number of 1. The commit identifies the source.",
+    "TG measures repeated single-token llama_process decode calls without sampling and without a preceding PP prompt."
+  ],
+  "sanity": "Greedy answers in all four modes matched on both prompts. This does not establish quality equivalence.",
+  "greedy": [
+    "31 tokens: What is 8 times 7? -> 8 times 7 is 56.",
+    "38 tokens: 대한민국의 수도는 어디인가요? 한 문장으로 답해 주세요. -> 대한민국의 수도는 서울특별시입니다."
+  ],
+  "command": "llama-bench -m MODEL -ngl 99 -fa 1 -t 10 -b 2048 -ub 512 -p PP -n TG -r 3 -o json",
+  "order": [
+    "a: upstream fork bit mixed",
+    "b: mixed bit fork upstream",
+    "c: fork upstream mixed bit",
+    "d: bit mixed upstream fork"
+  ],
+  "method": "Independent PP and TG tests, standard warmup, no loading time. Mean of per-run tokens/second and sample SD from samples_ns. Pooled a+b (6 samples) for PP128/TG64, c+d (6 samples) for PP512/TG128.",
+  "results": {
+    "pp128": {
+      "upstream": {
+        "mean_tps": 530.244,
+        "sd_tps": 19.286,
+        "delta_percent_vs_upstream": 0.0
+      },
+      "fork": {
+        "mean_tps": 523.296,
+        "sd_tps": 21.096,
+        "delta_percent_vs_upstream": -1.31
+      },
+      "bit": {
+        "mean_tps": 43.51,
+        "sd_tps": 0.164,
+        "delta_percent_vs_upstream": -91.79
+      },
+      "mixed": {
+        "mean_tps": 227.448,
+        "sd_tps": 0.625,
+        "delta_percent_vs_upstream": -57.11
+      }
+    },
+    "tg64": {
+      "upstream": {
+        "mean_tps": 34.869,
+        "sd_tps": 0.189,
+        "delta_percent_vs_upstream": 0.0
+      },
+      "fork": {
+        "mean_tps": 35.817,
+        "sd_tps": 0.226,
+        "delta_percent_vs_upstream": 2.72
+      },
+      "bit": {
+        "mean_tps": 20.85,
+        "sd_tps": 0.093,
+        "delta_percent_vs_upstream": -40.21
+      },
+      "mixed": {
+        "mean_tps": 35.119,
+        "sd_tps": 0.145,
+        "delta_percent_vs_upstream": 0.72
+      }
+    },
+    "pp512": {
+      "fork": {
+        "mean_tps": 719.726,
+        "sd_tps": 39.956,
+        "delta_percent_vs_upstream": 0.38
+      },
+      "upstream": {
+        "mean_tps": 717.021,
+        "sd_tps": 52.96,
+        "delta_percent_vs_upstream": 0.0
+      },
+      "mixed": {
+        "mean_tps": 228.919,
+        "sd_tps": 6.924,
+        "delta_percent_vs_upstream": -68.07
+      },
+      "bit": {
+        "mean_tps": 42.279,
+        "sd_tps": 0.194,
+        "delta_percent_vs_upstream": -94.1
+      }
+    },
+    "tg128": {
+      "fork": {
+        "mean_tps": 35.83,
+        "sd_tps": 0.128,
+        "delta_percent_vs_upstream": 3.17
+      },
+      "upstream": {
+        "mean_tps": 34.73,
+        "sd_tps": 0.234,
+        "delta_percent_vs_upstream": 0.0
+      },
+      "mixed": {
+        "mean_tps": 34.947,
+        "sd_tps": 0.247,
+        "delta_percent_vs_upstream": 0.63
+      },
+      "bit": {
+        "mean_tps": 20.917,
+        "sd_tps": 0.023,
+        "delta_percent_vs_upstream": -39.77
+      }
+    }
+  },
+  "measurements": [
+    {
+      "round": "a",
+      "mode": "upstream",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:36:31Z",
+      "samples_ns": [
+        248954458,
+        251164500,
+        247761458
+      ]
+    },
+    {
+      "round": "a",
+      "mode": "upstream",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:36:33Z",
+      "samples_ns": [
+        1832359750,
+        1845596375,
+        1845838042
+      ]
+    },
+    {
+      "round": "a",
+      "mode": "fork",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:36:40Z",
+      "samples_ns": [
+        237972250,
+        239549250,
+        232564875
+      ]
+    },
+    {
+      "round": "a",
+      "mode": "fork",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:36:41Z",
+      "samples_ns": [
+        1768791791,
+        1790260417,
+        1778956792
+      ]
+    },
+    {
+      "round": "a",
+      "mode": "bit",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:36:54Z",
+      "samples_ns": [
+        2945311084,
+        2952508542,
+        2956557750
+      ]
+    },
+    {
+      "round": "a",
+      "mode": "bit",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:37:06Z",
+      "samples_ns": [
+        3078461875,
+        3074820542,
+        3090014625
+      ]
+    },
+    {
+      "round": "a",
+      "mode": "mixed",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:37:17Z",
+      "samples_ns": [
+        562711250,
+        562190709,
+        561693667
+      ]
+    },
+    {
+      "round": "a",
+      "mode": "mixed",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:37:19Z",
+      "samples_ns": [
+        1826602584,
+        1812177500,
+        1825877709
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "mixed",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:37:26Z",
+      "samples_ns": [
+        561726417,
+        562469958,
+        565830041
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "mixed",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:37:28Z",
+      "samples_ns": [
+        1827662083,
+        1813410458,
+        1828526459
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "bit",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:37:35Z",
+      "samples_ns": [
+        2931719417,
+        2933451084,
+        2931749167
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "bit",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:37:46Z",
+      "samples_ns": [
+        3058926875,
+        3054648333,
+        3060787875
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "fork",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:38:07Z",
+      "samples_ns": [
+        254010833,
+        258062458,
+        247457625
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "fork",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:38:08Z",
+      "samples_ns": [
+        1788944542,
+        1799734417,
+        1794703708
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "upstream",
+      "test": "pp128",
+      "time_utc": "2026-12-23T07:38:16Z",
+      "samples_ns": [
+        234182209,
+        237604208,
+        230310958
+      ]
+    },
+    {
+      "round": "b",
+      "mode": "upstream",
+      "test": "tg64",
+      "time_utc": "2026-12-23T07:38:17Z",
+      "samples_ns": [
+        1828962667,
+        1839384667,
+        1820738792
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "fork",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:38:24Z",
+      "samples_ns": [
+        725988709,
+        758235750,
+        759974125
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "fork",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:38:27Z",
+      "samples_ns": [
+        3583652708,
+        3582799333,
+        3583481709
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "upstream",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:38:40Z",
+      "samples_ns": [
+        669867000,
+        669839333,
+        667435917
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "upstream",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:38:42Z",
+      "samples_ns": [
+        3657429750,
+        3668461375,
+        3664344750
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "mixed",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:39:01Z",
+      "samples_ns": [
+        2303912417,
+        2312347750,
+        2282349500
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "mixed",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:39:10Z",
+      "samples_ns": [
+        3681248792,
+        3690236458,
+        3685755834
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "bit",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:39:23Z",
+      "samples_ns": [
+        12220238500,
+        12101617042,
+        12081501916
+      ]
+    },
+    {
+      "round": "c",
+      "mode": "bit",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:40:12Z",
+      "samples_ns": [
+        6124577834,
+        6119758875,
+        6129640625
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "bit",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:40:34Z",
+      "samples_ns": [
+        12110907166,
+        12071252250,
+        12076793042
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "bit",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:41:23Z",
+      "samples_ns": [
+        6117065583,
+        6112376208,
+        6112981375
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "mixed",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:41:43Z",
+      "samples_ns": [
+        2178398334,
+        2174326709,
+        2178497666
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "mixed",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:41:51Z",
+      "samples_ns": [
+        3642774625,
+        3646847625,
+        3629997917
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "upstream",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:42:14Z",
+      "samples_ns": [
+        772009417,
+        764168833,
+        760657500
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "upstream",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:42:17Z",
+      "samples_ns": [
+        3706388125,
+        3705877583,
+        3711818416
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "fork",
+      "test": "pp512",
+      "time_utc": "2026-12-23T07:42:30Z",
+      "samples_ns": [
+        677689083,
+        677690000,
+        679823625
+      ]
+    },
+    {
+      "round": "d",
+      "mode": "fork",
+      "test": "tg128",
+      "time_utc": "2026-12-23T07:42:33Z",
+      "samples_ns": [
+        3553803083,
+        3563159334,
+        3567849667
+      ]
+    }
+  ],
+  "sha256": {
+    "PUPS v2": "7b2841163bd9d39fc72ade79c1555fee39f5a14742d60441cf7acfd7ba1c339e",
+    "common GGUF": "f66df82ed0c26afd5af77e642b53028b864d4f018adecee8d1fb40bdb90bae92",
+    "fork llama-bench": "3aff56bb019649887b317be6b12dc73905caa30a72bd229f0ec2a0a7f9993619",
+    "upstream llama-bench": "6fc3db528c4751fbcf41264c99c5574818de13602bd1b6e77a71ebe6d42fd7a6"
+  }
+}

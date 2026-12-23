@@ -1,0 +1,421 @@
+{
+  "attribution": "Based on Loyal Puli 30B by Loyal (https://loyal.ai) - repacked PULI v2 and restored Q4_K / Q8_0 GGUFs",
+  "revision": "4050012f91e3fb088446b4938b4fbb3553564bc0",
+  "upstream": "15dd768f9eafca0a24d9e2e063876d8034019a57",
+  "fork_base": "fde84461ed090fce3ce7b5b6fceaf2cf22313eae",
+  "fork_note": "Local working tree with Puli changes. The reported commit is the base.",
+  "flags": "-ngl 99 -fa on -t 8 -b 2048 -ub 512 -p 128,512 -n 64,128 -r 3 -o json -v",
+  "statistics": "Mean and sample standard deviation of six tokens/second readings, recomputed from nanoseconds.",
+  "gguf_sha256": {
+    "loyal-puli-30b.gguf": "7d3169fd63391bac68d9c622766b46bff61c79a8820f8a04c7ff7160cbf12136",
+    "q4_k.gguf": "e04ce1b9f5f6efc1efdfbdac316b5b9c09ee488466677cbd3303df084db61137",
+    "q8_0.gguf": "3747315428e15d78a7395ccfc467ba694204a353b260a7a99a5ed6aab8a26426"
+  },
+  "method": "Two processes per mode with three repetitions each. Separate prompt and single-token generation tests, warmup enabled. Loading, sampling, tokenizer and conversion time excluded.",
+  "formats": {
+    "PULI": "Original ternary projections, gain codes, channel multipliers and log scales. Q8 activations per 16 inputs for popcount. Q4_0 embedding, Q5_0/Q8_0 K/V and Q5_0 head.",
+    "q4_k": "Inverse FWHT, channel multiplication, BF16 rounding, then reference Q4_K for all matrices.",
+    "q8_0": "Same restoration and BF16 rounding, then reference Q8_0 for all matrices."
+  },
+  "runs": {
+    "fast": {
+      "build_base": "fde8446",
+      "type": "muse-glimmer 30B PULI v2",
+      "gguf_bytes": 8873953664,
+      "GGML_METAL_PULI_BIT_PREFILL": 0,
+      "GGML_METAL_PULI_ALL_BITS": 0,
+      "pp128": {
+        "mean_tps": 127.82,
+        "sd_tps": 0.518,
+        "samples_ns": [
+          1001613959,
+          1008663584,
+          1002375667,
+          997854000,
+          1000609334,
+          997413209
+        ]
+      },
+      "pp512": {
+        "mean_tps": 129.789,
+        "sd_tps": 0.486,
+        "samples_ns": [
+          3958152667,
+          3957817875,
+          3958222792,
+          3927210417,
+          3937266542,
+          3930750333
+        ]
+      },
+      "tg64": {
+        "mean_tps": 23.633,
+        "sd_tps": 0.088,
+        "samples_ns": [
+          2720586583,
+          2709515833,
+          2717715584,
+          2706516792,
+          2694369875,
+          2699698333
+        ]
+      },
+      "tg128": {
+        "mean_tps": 23.616,
+        "sd_tps": 0.104,
+        "samples_ns": [
+          5430524125,
+          5456210708,
+          5434129042,
+          5400593583,
+          5399373500,
+          5399625333
+        ]
+      }
+    },
+    "bits": {
+      "build_base": "fde8446",
+      "type": "muse-glimmer 30B PULI v2",
+      "gguf_bytes": 8873953664,
+      "GGML_METAL_PULI_BIT_PREFILL": 1,
+      "GGML_METAL_PULI_ALL_BITS": 0,
+      "pp128": {
+        "mean_tps": 47.494,
+        "sd_tps": 0.935,
+        "samples_ns": [
+          2658102041,
+          2655965542,
+          2663631250,
+          2668019042,
+          2758502334,
+          2771403667
+        ]
+      },
+      "pp512": {
+        "mean_tps": 48.004,
+        "sd_tps": 0.143,
+        "samples_ns": [
+          10728417458,
+          10653631708,
+          10661594584,
+          10648931084,
+          10638749083,
+          10664240750
+        ]
+      },
+      "tg64": {
+        "mean_tps": 23.446,
+        "sd_tps": 0.162,
+        "samples_ns": [
+          2716859000,
+          2716011166,
+          2719206291,
+          2731780958,
+          2766204042,
+          2728903583
+        ]
+      },
+      "tg128": {
+        "mean_tps": 23.621,
+        "sd_tps": 0.09,
+        "samples_ns": [
+          5434415000,
+          5438220166,
+          5436138542,
+          5402115333,
+          5413962459,
+          5388934375
+        ]
+      }
+    },
+    "upstream-q4_k": {
+      "build_base": "15dd768",
+      "type": "muse-glimmer 30B Q4_K - Small",
+      "gguf_bytes": 15686267488,
+      "GGML_METAL_PULI_BIT_PREFILL": 0,
+      "GGML_METAL_PULI_ALL_BITS": 0,
+      "pp128": {
+        "mean_tps": 125.463,
+        "sd_tps": 0.324,
+        "samples_ns": [
+          1018808000,
+          1024903292,
+          1020891000,
+          1019541416,
+          1017069792,
+          1020165917
+        ]
+      },
+      "pp512": {
+        "mean_tps": 127.469,
+        "sd_tps": 0.179,
+        "samples_ns": [
+          4015538167,
+          4017413583,
+          4015361542,
+          4012089792,
+          4012159667,
+          4027405875
+        ]
+      },
+      "tg64": {
+        "mean_tps": 15.675,
+        "sd_tps": 0.016,
+        "samples_ns": [
+          4078733375,
+          4086650209,
+          4076980125,
+          4086662792,
+          4082826875,
+          4085293584
+        ]
+      },
+      "tg128": {
+        "mean_tps": 15.663,
+        "sd_tps": 0.014,
+        "samples_ns": [
+          8177877375,
+          8161446625,
+          8175407125,
+          8173405917,
+          8165391916,
+          8179104792
+        ]
+      }
+    },
+    "fork-q4_k": {
+      "build_base": "fde8446",
+      "type": "muse-glimmer 30B Q4_K - Small",
+      "gguf_bytes": 15686267488,
+      "GGML_METAL_PULI_BIT_PREFILL": 0,
+      "GGML_METAL_PULI_ALL_BITS": 0,
+      "pp128": {
+        "mean_tps": 123.829,
+        "sd_tps": 0.353,
+        "samples_ns": [
+          1030800375,
+          1034847333,
+          1036770209,
+          1029350958,
+          1034536750,
+          1035823875
+        ]
+      },
+      "pp512": {
+        "mean_tps": 127.028,
+        "sd_tps": 0.132,
+        "samples_ns": [
+          4031267250,
+          4034875333,
+          4030509250,
+          4035425958,
+          4026309917,
+          4025324833
+        ]
+      },
+      "tg64": {
+        "mean_tps": 15.509,
+        "sd_tps": 0.213,
+        "samples_ns": [
+          4095089917,
+          4188881500,
+          4212235000,
+          4088968667,
+          4089981917,
+          4088044750
+        ]
+      },
+      "tg128": {
+        "mean_tps": 15.511,
+        "sd_tps": 0.138,
+        "samples_ns": [
+          8240443417,
+          8211781959,
+          8387328500,
+          8194664250,
+          8286260792,
+          8197177291
+        ]
+      }
+    },
+    "upstream-q8_0": {
+      "build_base": "15dd768",
+      "type": "muse-glimmer 30B Q8_0",
+      "gguf_bytes": 29612962400,
+      "GGML_METAL_PULI_BIT_PREFILL": 0,
+      "GGML_METAL_PULI_ALL_BITS": 0,
+      "pp128": {
+        "mean_tps": 129.938,
+        "sd_tps": 0.474,
+        "samples_ns": [
+          989504459,
+          987334750,
+          986356958,
+          984966792,
+          983191375,
+          979201167
+        ]
+      },
+      "pp512": {
+        "mean_tps": 131.82,
+        "sd_tps": 0.78,
+        "samples_ns": [
+          3926773250,
+          3883212625,
+          3886715209,
+          3863827250,
+          3863595959,
+          3881121042
+        ]
+      },
+      "tg64": {
+        "mean_tps": 8.706,
+        "sd_tps": 0.059,
+        "samples_ns": [
+          7415462084,
+          7396652792,
+          7372262334,
+          7312501334,
+          7304484666,
+          7306797625
+        ]
+      },
+      "tg128": {
+        "mean_tps": 8.698,
+        "sd_tps": 0.056,
+        "samples_ns": [
+          14807131667,
+          14848977542,
+          14724656916,
+          14648498875,
+          14606597834,
+          14661289584
+        ]
+      }
+    },
+    "all-bits": {
+      "build_base": "fde8446",
+      "type": "muse-glimmer 30B PULI v2",
+      "gguf_bytes": 8873953664,
+      "GGML_METAL_PULI_BIT_PREFILL": 0,
+      "GGML_METAL_PULI_ALL_BITS": 1,
+      "pp128": {
+        "mean_tps": 43.58,
+        "sd_tps": 0.069,
+        "samples_ns": [
+          2938513791,
+          2931575708,
+          2931325417,
+          2942443375,
+          2940826375,
+          2937919959
+        ]
+      },
+      "pp512": {
+        "mean_tps": 43.359,
+        "sd_tps": 0.106,
+        "samples_ns": [
+          11782612708,
+          11785558959,
+          11862801958,
+          11804514583,
+          11810310042,
+          11804821333
+        ]
+      },
+      "tg64": {
+        "mean_tps": 19.236,
+        "sd_tps": 0.11,
+        "samples_ns": [
+          3363987375,
+          3319614167,
+          3331234125,
+          3315278750,
+          3320845375,
+          3312381250
+        ]
+      },
+      "tg128": {
+        "mean_tps": 19.257,
+        "sd_tps": 0.121,
+        "samples_ns": [
+          6626723250,
+          6614738042,
+          6731039417,
+          6632999792,
+          6641424125,
+          6636345500
+        ]
+      }
+    }
+  },
+  "gpu": "Apple M4 Pro",
+  "order_utc": [
+    [
+      "2026-12-23T08:10:58Z",
+      "a-fast"
+    ],
+    [
+      "2026-12-23T08:11:43Z",
+      "a-bits"
+    ],
+    [
+      "2026-12-23T08:13:08Z",
+      "a-upstream-q4_k"
+    ],
+    [
+      "2026-12-23T08:14:06Z",
+      "a-fork-q4_k"
+    ],
+    [
+      "2026-12-23T08:15:23Z",
+      "a-upstream-q8_0"
+    ],
+    [
+      "2026-12-23T08:16:53Z",
+      "b-upstream-q8_0"
+    ],
+    [
+      "2026-12-23T08:18:25Z",
+      "b-fork-q4_k"
+    ],
+    [
+      "2026-12-23T08:19:24Z",
+      "b-upstream-q4_k"
+    ],
+    [
+      "2026-12-23T08:20:24Z",
+      "b-bits"
+    ],
+    [
+      "2026-12-23T08:21:44Z",
+      "b-fast"
+    ],
+    [
+      "2026-12-23T08:24:45Z",
+      "a-all-bits"
+    ],
+    [
+      "2026-12-23T08:27:00Z",
+      "b-all-bits"
+    ]
+  ],
+  "memory_gib": 48,
+  "notes": [
+    "Upstream 15dd768f was master at the beginning of the comparison. The subsequent commits through 4ad6576f changed CUDA and tests only.",
+    "Upstream rejected native GGUF tensor type 46. This comparison uses the same checkpoint but different storage and activation precision. The Q4_K control uses one identical file on both engines.",
+    "The all-bits opt-in was added after the first five modes were measured. Both all-bits repetitions and a separate default-mode confirmation used the final build. The confirmation is excluded from the six-sample means.",
+    "Greedy English arithmetic and Korean geography smoke tests passed. No claim of equivalent task accuracy."
+  ],
+  "build_sha256": {
+    "fork_first_five": "8e62376a97a0334cc6a2ec7acdfde6c9a13e42d80ceafff15aad19416fd498bc",
+    "fork_final": "5dec9b82cbbec2ae795dae865e40f4ca6ed1f217e3b78ed85f9bc82c1a5f38a5",
+    "upstream": "6fc3db528c4751fbcf41264c99c5574818de13602bd1b6e77a71ebe6d42fd7a6"
+  },
+  "confirmation": {
+    "pp128": 126.840876,
+    "pp512": 128.705163,
+    "tg64": 23.497558,
+    "tg128": 23.279062
+  }
+}

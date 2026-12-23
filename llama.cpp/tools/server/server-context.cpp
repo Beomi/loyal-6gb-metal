@@ -5581,7 +5581,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 }
 
 std::unique_ptr<server_res_generator> server_routes::create_response(bool bypass_sleep) {
-    return std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
+    auto response = std::make_unique<server_res_generator>(queue_tasks, queue_results, params.sleep_idle_seconds, bypass_sleep);
+    if (meta && meta->model_ftype == llama_ftype_name(LLAMA_FTYPE_MOSTLY_PULI)) {
+        response->headers["X-Model-Attribution"] = "Based on Loyal Puli 30B by Loyal (https://loyal.ai) - GGUF bit-mask conversion";
+    }
+    return response;
 }
 
 server_routes::server_routes(const common_params & params, server_context & ctx_server)

@@ -6,6 +6,7 @@
 #include "traits.h"
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "quants.h"
 #include "ggml-threading.h"
 #include "unary-ops.h"
@@ -20,6 +21,10 @@
 #include <malloc.h> // using malloc.h with MSC/MINGW
 #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
 #include <alloca.h>
+#endif
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 #include <assert.h>
@@ -215,6 +220,75 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+static void ggml_vec_dot_puli_f32(int n, float * s, size_t bs, const void * vx, size_t bx,
+                                  const void * vy, size_t by, int nrc) {
+    GGML_ASSERT(n % 256 == 0 && nrc == 1);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    static const float gains[] = { PULI_GAINS };
+    const block_puli * x = vx;
+    const float * y = vy;
+    float sum = 0;
+    for (int b = 0; b < n/256; ++b) {
+        for (int h = 0; h < 2; ++h) {
+            float acc = 0;
+            for (int g = h*8; g < h*8+8; ++g, y += 16) {
+                const uint32_t mask = x[b].masks[g];
+#if defined(__aarch64__) && defined(__ARM_NEON)
+                const uint32x4_t m = vdupq_n_u32(mask);
+                float32x4_t sums = vdupq_n_f32(0);
+                for (int j = 0; j < 16; j += 4) {
+                    const uint32x4_t bits = { 1u<<j, 2u<<j, 4u<<j, 8u<<j };
+                    const uint32x4_t sign = vshlq_n_u32(vtstq_u32(m, vshlq_n_u32(bits, 16)), 31);
+                    const uint32x4_t input = vreinterpretq_u32_f32(vld1q_f32(y+j));
+                    sums = vaddq_f32(sums, vreinterpretq_f32_u32(vandq_u32(vtstq_u32(m, bits), veorq_u32(input, sign))));
+                }
+                const float part = vaddvq_f32(sums);
+#else
+                float part = 0;
+                for (int j = 0; j < 16; ++j) {
+                    if ((mask >> j) & 1) {
+                        part += (mask >> (16+j)) & 1 ? -y[j] : y[j];
+                    }
+                }
+#endif
+                acc += part*gains[(x[b].gains >> (2*g)) & 3];
+            }
+            sum += acc * GGML_FP16_TO_FP32(x[b].d) * exp2f(((int) x[b].log_scale[h] - 128)/24.f);
+        }
+    }
+    *s = sum;
+}
+
+static void ggml_vec_dot_pups_f32(int n, float * s, size_t bs, const void * vx, size_t bx,
+                                  const void * vy, size_t by, int nrc) {
+    GGML_ASSERT(n % 256 == 0 && nrc == 1);
+    GGML_UNUSED(bs);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    const block_pups * x = vx;
+    const float * y = vy;
+    float sum = 0;
+    for (int b = 0; b < n/256; ++b) {
+        float acc = 0;
+        for (int g = 0; g < 64; ++g, y += 4) {
+            const unsigned nz = (x[b].nz[g/2] >> (4*(g%2))) & 15;
+            const unsigned neg = x[b].neg[g/2] >> (4*(g%2));
+            const unsigned code = (x[b].ratio[g/4] >> (2*(g%4))) & 3;
+            float part = 0;
+            for (int j = 0; j < 4; ++j) {
+                if ((nz >> j) & 1) {
+                    part += (neg >> j) & 1 ? -y[j] : y[j];
+                }
+            }
+            acc += part * ggml_pups_step(nz, code);
+        }
+        sum += x[b].d * acc;
+    }
+    *s = sum;
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
@@ -406,6 +480,16 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
         .vec_dot_type             = GGML_TYPE_BF16,
         .nrows                    = 1,
+    },
+    [GGML_TYPE_PULI] = {
+        .vec_dot      = ggml_vec_dot_puli_f32,
+        .vec_dot_type = GGML_TYPE_F32,
+        .nrows        = 1,
+    },
+    [GGML_TYPE_PUPS] = {
+        .vec_dot      = ggml_vec_dot_pups_f32,
+        .vec_dot_type = GGML_TYPE_F32,
+        .nrows        = 1,
     },
     [GGML_TYPE_TQ1_0] = {
         .from_float               = quantize_row_tq1_0,

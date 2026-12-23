@@ -4130,6 +4130,46 @@ static bool ggml_metal_tq1_batch(ggml_metal_op_t ctx, const ggml_tensor * op,
     return true;
 }
 
+static bool ggml_metal_puli_all_bits() {
+    static const bool enabled = [] {
+        const char * v = std::getenv("GGML_METAL_PULI_ALL_BITS");
+        return v && strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+static void ggml_metal_op_puli(ggml_metal_op_t ctx, const ggml_tensor * op) {
+    auto enc = ctx->enc;
+    const auto * w = op->src[0];
+    const auto * x = op->src[1];
+    GGML_ASSERT(ggml_nelements(x)/16 <= UINT32_MAX && ggml_nelements(w)/16 <= UINT32_MAX);
+    uint32_t shape[] = { uint32_t(w->ne[0]/16), uint32_t(w->ne[1]), uint32_t(ggml_nrows(x)), 0 };
+    uint32_t count = shape[0]*shape[2];
+    const int tile = shape[2] >= 4 ? 4 : 1;
+    const char * name = tile == 4 ? "kernel_puli_popcount_4" : "kernel_puli_popcount";
+    const char * pack = "kernel_puli_pack";
+    auto encode = ggml_metal_library_compile_pipeline(ctx->lib, pack, pack, nullptr);
+    auto dot = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+    auto bits = ggml_metal_encoder_tq1_scratch(enc, size_t(count)*(8*sizeof(uint16_t)+sizeof(float)));
+    GGML_ASSERT(bits.metal && dot.pipeline && encode.pipeline);
+
+    // The shared scratch buffer can still be in use by the preceding projection.
+    ggml_metal_op_concurrency_reset(ctx);
+    ggml_metal_encoder_set_pipeline(enc, encode);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x), 0);
+    ggml_metal_encoder_set_buffer(enc, bits, 1);
+    ggml_metal_encoder_set_bytes(enc, &count, sizeof(count), 2);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (count+127)/128, 1, 1, 128, 1, 1);
+    ggml_metal_op_concurrency_reset(ctx);
+    ggml_metal_encoder_set_pipeline(enc, dot);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w), 0);
+    ggml_metal_encoder_set_buffer(enc, bits, 1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 2);
+    ggml_metal_encoder_set_bytes(enc, shape, sizeof(shape), 3);
+    const int rows = tile == 1 ? 16 : 4;
+    ggml_metal_encoder_dispatch_threadgroups(enc, (shape[1]+rows-1)/rows, (shape[2]+tile-1)/tile, 1, 32, 4, 1);
+}
+
 int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -4137,6 +4177,58 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_t enc = ctx->enc;
 
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    if (op->src[0]->type == GGML_TYPE_PULI) {
+        static const bool bit_prefill = [] {
+            const char * v = std::getenv("GGML_METAL_PULI_BIT_PREFILL");
+            return v && strcmp(v, "1") == 0;
+        }();
+        if (bit_prefill || ggml_metal_puli_all_bits() || !ggml_metal_op_mul_mat_use_mm(op, props_dev->has_simdgroup_mm)) {
+            ggml_metal_op_puli(ctx, op);
+            return 1;
+        }
+    }
+
+    if (ggml_get_op_params_i32(op, 1) == GGML_HINT_BIT_SERIAL) {
+        static const bool enabled = [] {
+            const char * value = std::getenv("GGML_METAL_PUPS_BIT_LINEAR");
+            return !value || strcmp(value, "0") != 0;
+        }();
+        const ggml_tensor * w = op->src[0];
+        const ggml_tensor * x = op->src[1];
+        const bool puli = ggml_metal_puli_all_bits() && (w->type == GGML_TYPE_Q5_0 || w->type == GGML_TYPE_Q8_0);
+        if ((puli || (enabled && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32))) &&
+                ggml_is_matrix(w) && ggml_is_contiguous_rows(w) && x->type == GGML_TYPE_F32 &&
+                op->type == GGML_TYPE_F32 && ggml_is_contiguous(op) && !op->src[2] && !op->src[3]) {
+            const int tile = !puli && ggml_nrows(x) >= 4 ? 4 : 1;
+            const char * name = w->type == GGML_TYPE_F16 ?
+                (tile == 4 ? "kernel_bit_linear_f16_4" : "kernel_bit_linear_f16") :
+                (tile == 4 ? "kernel_bit_linear_f32_4" : "kernel_bit_linear_f32");
+            if (puli) {
+                name = w->type == GGML_TYPE_Q5_0 ? "kernel_puli_linear_q5" : "kernel_puli_linear_q8";
+            }
+            auto pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+            GGML_ASSERT(pipeline.pipeline);
+            ggml_metal_kargs_mul_mv args = {};
+            args.ne00 = w->ne[0];
+            args.ne01 = w->ne[1];
+            args.nb01 = w->nb[1];
+            args.ne11 = x->ne[1];
+            args.ne12 = x->ne[2];
+            args.ne1  = ggml_nrows(x);
+            args.nb10 = x->nb[0];
+            args.nb11 = x->nb[1];
+            args.nb12 = x->nb[2];
+            args.nb13 = x->nb[3];
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w), 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x), 2);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (w->ne[1] + 3)/4, (ggml_nrows(x) + tile - 1)/tile, 1, 32, 4, 1);
+            return 1;
+        }
+    }
 
     if (op->src[0]->type == GGML_TYPE_Q3_K && ggml_metal_op_q3_packed(ctx, op)) {
         return 1;

@@ -440,6 +440,22 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         }
     }
 
+    if (src0 && src0->type == GGML_TYPE_PULI) {
+        return op->op == GGML_OP_GET_ROWS ||
+               (op->op == GGML_OP_MUL_MAT && src1->type == GGML_TYPE_F32 && !op->src[2] && !op->src[3]);
+    }
+    if (src0 && src0->type == GGML_TYPE_PUPS_PLE) {
+        return op->op == GGML_OP_GET_ROWS;
+    }
+    if (src0 && src0->type == GGML_TYPE_PUPS) {
+        return op->op == GGML_OP_GET_ROWS ||
+               (op->op == GGML_OP_MUL_MAT_ID && src1->type == GGML_TYPE_F32 &&
+                !op->src[3] && !op->src[4]);
+    }
+    if (op->type == GGML_TYPE_PULI || op->type == GGML_TYPE_PUPS || op->type == GGML_TYPE_PUPS_PLE) {
+        return false; // no encoder for these checkpoint-only formats
+    }
+
     switch (op->op) {
         case GGML_OP_FLASH_ATTN_EXT:
             return !ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op);

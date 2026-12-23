@@ -64,6 +64,18 @@ GGML_API void dequantize_row_q5_K(const block_q5_K * GGML_RESTRICT x, float * GG
 GGML_API void dequantize_row_q6_K(const block_q6_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_q8_K(const block_q8_K * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
+GGML_API void dequantize_row_puli(const block_puli * x, float * y, int64_t k);
+GGML_API void dequantize_row_pups(const block_pups * x, float * y, int64_t k);
+GGML_API void dequantize_row_pups_ple(const block_pups_ple * x, float * y, int64_t k);
+
+static inline float ggml_pups_step(unsigned mask, unsigned code) {
+    static const float levels[] = { PUPS_LEVELS };
+    static const float inv_sqrt[] = { 1.f, 1.f, 0.70710678f, 0.57735027f, 0.5f };
+    // Population count for a four-bit nonzero mask, including empty groups.
+    mask -= (mask >> 1) & 5;
+    return 1.f + levels[code] * inv_sqrt[(mask & 3) + (mask >> 2)];
+}
+
 GGML_API void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 

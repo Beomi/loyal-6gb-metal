@@ -15,12 +15,12 @@ cd "${1:-$V/../llama.cpp}"
 D=build/ggml/src
 scratch=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/tq1-verify.XXXXXXXX")
 clean_tests() {
-    /bin/rm -f "$scratch/check-transform" "$scratch/check-layout" "$scratch/check-dot" "$scratch/check-q3" "$scratch/check-rms" "$scratch/check-prefill" "$scratch/check-lut4" \
+    /bin/rm -f "$scratch/check-transform" "$scratch/check-layout" "$scratch/check-dot" "$scratch/check-pups" "$scratch/check-puli" "$scratch/check-q3" "$scratch/check-rms" "$scratch/check-prefill" "$scratch/check-lut4" \
         "$scratch/general.bin" "$scratch/packed.bin" "$scratch/metal.log" "$scratch/check-lut-cache"
     /bin/rmdir "$scratch"
 }
 trap clean_tests EXIT
-for test in check-dot check-q3 check-rms check-layout check-transform check-prefill check-lut4; do
+for test in check-dot check-pups check-puli check-q3 check-rms check-layout check-transform check-prefill check-lut4; do
     /usr/bin/c++ -std=c++17 -O3 -Iggml/include -Iggml/src "$V/$test.cpp" -o "$scratch/$test" \
         "$D/libggml.a" "$D/libggml-cpu.a" "$D/ggml-blas/libggml-blas.a" -framework Accelerate \
         "$D/ggml-metal/libggml-metal.a" "$D/libggml-base.a" -lm -framework Foundation -framework Metal -framework MetalKit
@@ -34,6 +34,15 @@ run_case() {
         /usr/bin/grep -m 1 -F "loaded $kernel" "$scratch/metal.log" || { echo "Missing required Metal dispatch: $kernel" >&2; return 1; }
     fi
 }
+run_case kernel_mul_mm env GGML_METAL_PULI_ALL_BITS=0 GGML_METAL_PULI_BIT_PREFILL=0 "$scratch/check-puli"
+grep -m 1 'loaded kernel_puli_popcount ' "$scratch/metal.log"
+run_case kernel_puli_popcount_4 env GGML_METAL_PULI_ALL_BITS=1 GGML_METAL_PULI_BIT_PREFILL=0 "$scratch/check-puli"
+grep -m 1 'loaded kernel_puli_linear_q5' "$scratch/metal.log"
+grep -m 1 'loaded kernel_puli_linear_q8' "$scratch/metal.log"
+if grep -q 'loaded kernel_mul_mm.*_puli_' "$scratch/metal.log"; then exit 1; fi
+run_case kernel_mul_mv_id_pups_f32 env GGML_METAL_PUPS_BIT_LINEAR=1 "$scratch/check-pups"
+grep -m 1 'loaded kernel_bit_linear_f16' "$scratch/metal.log"
+grep -m 1 'loaded kernel_bit_linear_f32' "$scratch/metal.log"
 # Use the same vocabulary weights for paired and single-token projections.
 # Only the explicit model argument enables the full TQ1 cache check.
 set -- "$scratch/check-q3"

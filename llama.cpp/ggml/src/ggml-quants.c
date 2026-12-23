@@ -2441,6 +2441,51 @@ size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * row_size;
 }
 
+void dequantize_row_puli(const block_puli * x, float * y, int64_t k) {
+    static const float gains[] = { PULI_GAINS };
+    assert(k % 256 == 0);
+    for (int64_t b = 0; b < k/256; ++b) {
+        for (int h = 0; h < 2; ++h) {
+            const float scale = GGML_FP16_TO_FP32(x[b].d) * exp2f(((int) x[b].log_scale[h] - 128)/24.f);
+            for (int g = h*8; g < h*8+8; ++g) {
+                const float d = scale * gains[(x[b].gains >> (2*g)) & 3];
+                const uint32_t mask = x[b].masks[g];
+                for (int j = 0; j < 16; ++j) {
+                    *y++ = (mask >> j) & 1 ? ((mask >> (16+j)) & 1 ? -d : d) : 0.f;
+                }
+            }
+        }
+    }
+}
+
+void dequantize_row_pups(const block_pups * x, float * y, int64_t k) {
+    assert(k % 256 == 0);
+    for (int64_t b = 0; b < k/256; ++b) {
+        for (int g = 0; g < 64; ++g) {
+            const unsigned nz = (x[b].nz[g/2] >> (4*(g%2))) & 15;
+            const unsigned neg = x[b].neg[g/2] >> (4*(g%2));
+            const unsigned code = (x[b].ratio[g/4] >> (2*(g%4))) & 3;
+            const float d = x[b].d * ggml_pups_step(nz, code);
+            for (int j = 0; j < 4; ++j) {
+                *y++ = (nz >> j) & 1 ? ((neg >> j) & 1 ? -d : d) : 0.f;
+            }
+        }
+    }
+}
+
+void dequantize_row_pups_ple(const block_pups_ple * x, float * y, int64_t k) {
+    assert(k % 128 == 0);
+    for (int64_t b = 0; b < k/128; ++b) {
+        const float d = fmaxf(GGML_FP16_TO_FP32(x[b].d), 1e-8f);
+        for (int j = 0; j < 128; j += 5) {
+            int v = x[b].trits[j/5];
+            for (int i = 0; i < 5 && j+i < 128; ++i, v /= 3) {
+                *y++ = (v%3 - 1)*d;
+            }
+        }
+    }
+}
+
 void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_K == 0);
     const int64_t nb = k / QK_K;
@@ -5700,6 +5745,23 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                         return false;
                     }
                 }
+            } break;
+        case GGML_TYPE_PULI:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_puli, data, nb);
+            } break;
+        case GGML_TYPE_PUPS:
+            {
+                const block_pups * q = (const block_pups *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_float(q[i].d, i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_PUPS_PLE:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_pups_ple, data, nb);
             } break;
         case GGML_TYPE_TQ1_0:
             {

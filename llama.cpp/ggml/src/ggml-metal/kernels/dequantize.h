@@ -763,6 +763,25 @@ inline int tq1_0_trit(uint8_t q, uint mul) {
     return int((((uint(q)*mul) & 255u)*3u) >> 8u) - 1;
 }
 
+inline float puli_scale(device const block_puli & b, uint g) {
+    constexpr float gains[] = { PULI_GAINS };
+    const float e = (float(b.log_scale[g >> 3]) - 128.0f) * (1.0f/24.0f);
+    return float(b.d) * exp2(e) * gains[(b.gains >> (2*g)) & 3];
+}
+
+// Expand only the current 16-weight tile for the optional SIMD matrix path.
+template <typename type4x4>
+void dequantize_puli(device const block_puli * xb, short il, thread type4x4 & reg) {
+    const uint mask = xb->masks[il];
+    const float d = puli_scale(*xb, il);
+    float4x4 v;
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        const uint4 bits = uint4(1, 2, 4, 8) << (4*j);
+        v[j] = select(float4(0), select(float4(d), float4(-d), ((mask >> 16) & bits) != 0), (mask & bits) != 0);
+    }
+    reg = (type4x4)v;
+}
+
 template <typename type4x4>
 void dequantize_tq1_0(device const block_tq1_0 * xb, short il, thread type4x4 & reg) {
     constexpr ushort pow3[5] = { 1, 3, 9, 27, 81 };

@@ -785,6 +785,8 @@ struct llama_hadamard {
     std::unordered_map<std::string, uint32_t> weight_blocks;
     std::unordered_map<std::string, uint32_t> inverse_blocks;
 
+    // Puli has a distinct signed input multiplier for every projection.
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> channel_scales;
     std::map<uint32_t, std::vector<int32_t>> sign_data;
 
     bool gdn_v_grouped = false;

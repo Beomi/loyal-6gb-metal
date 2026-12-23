@@ -926,6 +926,27 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .type_size                = 0,
         .is_quantized             = false,
     },
+    [GGML_TYPE_PULI] = {
+        .type_name    = "puli",
+        .blck_size    = 256,
+        .type_size    = sizeof(block_puli),
+        .is_quantized = true,
+        .to_float     = (ggml_to_float_t) dequantize_row_puli,
+    },
+    [GGML_TYPE_PUPS] = {
+        .type_name    = "pups",
+        .blck_size    = 256,
+        .type_size    = sizeof(block_pups),
+        .is_quantized = true,
+        .to_float     = (ggml_to_float_t) dequantize_row_pups,
+    },
+    [GGML_TYPE_PUPS_PLE] = {
+        .type_name    = "pups_ple",
+        .blck_size    = 128,
+        .type_size    = sizeof(block_pups_ple),
+        .is_quantized = true,
+        .to_float     = (ggml_to_float_t) dequantize_row_pups_ple,
+    },
     [GGML_TYPE_TQ1_0] = {
         .type_name                = "tq1_0",
         .blck_size                = QK_K,
